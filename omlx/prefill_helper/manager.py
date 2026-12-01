@@ -178,7 +178,7 @@ def held_layers(
 ) -> int:
     """Layers the helper holds: as many as fit, or the fixed number."""
     shared, per_layer = adapter.memory_plan(model_path)
-    limit = adapter.split_limit(len(per_layer))
+    limit = adapter.split_limit(len(per_layer), model_path)
     budgets = helper_budget(info)
     if not budgets:
         # A helper daemon starts only with a GPU, so a lost one may come back.

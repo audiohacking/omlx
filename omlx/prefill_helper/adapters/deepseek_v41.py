@@ -98,7 +98,7 @@ class DeepseekV41Adapter(StageAdapter):
     def layer_count(self, lm: Any) -> int:
         return lm._config.n_layers
 
-    def split_limit(self, n_layers: int) -> int:
+    def split_limit(self, n_layers: int, model_path: str | Path | None = None) -> int:
         # The CED midpoint holds the decoder replay input, so it stays here.
         return n_layers // 2
 
