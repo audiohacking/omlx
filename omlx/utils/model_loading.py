@@ -13,6 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from ..model_discovery import is_inkling2_release_config
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
 from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -495,12 +496,7 @@ def normalize_inkling2_modelopt_quant(cfg: dict) -> dict:
     The Inkling 2 loader builds the expert carriers itself, and mlx-lm's ModelOpt
     branch would otherwise infer a format for them and fail.
     """
-    if cfg.get("model_type") not in INKLING2_MODEL_TYPES or isinstance(
-        cfg.get("quantization"), dict
-    ):
-        return cfg
-    qc = cfg.get("quantization_config")
-    if isinstance(qc, dict) and qc.get("quant_method") == "modelopt":
+    if is_inkling2_release_config(cfg):
         del cfg["quantization_config"]
     return cfg
 
@@ -1129,7 +1125,7 @@ def maybe_apply_pre_load_patches(
                 # The M5 packed verify kernels keep a 5-row verify close to
                 # a 4-row one on dense Qwen, so depth 4 pays there.
                 set_mtp_depth(4)
-            elif model_type == "deepseek_v41":
+            elif model_type in ("deepseek_v41", "ernie5_5_moe"):
                 # DSpark drafts a whole dspark_block_size block per cycle.
                 block = (text_config or config).get("dspark_block_size")
                 set_mtp_depth(int(block) if block else 3)
@@ -1475,6 +1471,8 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
+        "inkling2",
+        "inkling2_loop",
     ),
     "batched": (
         "qwen3_5",
@@ -1501,7 +1499,7 @@ def dflash_compatibility(
         return True, ""
     return False, (
         "DFlash supports Qwen3, Qwen3.5/3.6, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
-        "Muse Glimmer and MiniCPM-V 4.7 models "
+        "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"
     )
