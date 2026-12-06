@@ -1923,6 +1923,34 @@ def test_qwen4_split_matches_whole_model(k, prefix):
     _split_matches(QWEN4, lambda: _qwen4(4), ids, [9, 6, 7], k, prefix, _qwen4_state)
 
 
+def test_qwen4_moe_split_feeds_a_block_drafter_its_taps():
+    k, start = 2, 3
+    host, helper = _qwen4(4), _qwen4(4)
+    QWEN4.keep_first(helper, k)
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 12)))
+    # Qwen4 MoE taps the next layer's mixed attention input when a block
+    # drafter is attached; tap 1 is layer 2's, on this side of the cut.
+    host.model.args.model_type = "qwen4_moe_text"
+    drafted = SimpleNamespace(_omlx_drafter=object())
+    host.model._omlx_mtp_prime_host = lambda: drafted
+    sink = []
+    host.model(
+        ids, cache=host.make_cache(), capture_layer_ids=[0, 1, 2], hidden_sink=sink
+    )
+
+    here, there = Capture([0, 1, 2], start), Capture([0, 1], start)
+    inputs = QWEN4.job_feed(host, None, np.asarray(ids[0]), [ids.shape[1]], k)(0)
+    boundary, state = QWEN4.run_first(
+        helper, helper.make_cache(), ids, 0, inputs, there
+    )
+    QWEN4.run_rest(None, host, host.make_cache(), ids, k, boundary, state, capture=here)
+
+    assert list(there.out) == [0] and list(here.out) == [1, 2]
+    taps = [there.out[0], here.out[1], here.out[2]]
+    for tap, whole in zip(taps, sink):
+        np.testing.assert_array_equal(np.asarray(tap), np.asarray(whole[:, start:]))
+
+
 def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
     lm = _qwen4(4)
     cache = lm.make_cache()

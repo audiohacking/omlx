@@ -65,9 +65,17 @@ def _positions(item: Any, length: int) -> mx.array:
 
 
 def _run_layers(
-    lm: Any, h: mx.array, tokens: mx.array, layers: list, cache: list
+    lm: Any,
+    h: mx.array,
+    tokens: mx.array,
+    layers: list,
+    cache: list,
+    first: int = 0,
+    capture: Capture | None = None,
 ) -> mx.array:
-    """``layers`` on the residual streams; returns them with every write applied."""
+    """``layers`` (global ids from ``first``) on the residual streams; returns
+    them with every write applied. A draft tap names layer ``i`` but is the
+    mixed attention input of layer ``i + 1``, as in the model forward."""
     language = _language(lm)
     attention = next(
         (c for layer, c in zip(layers, cache) if not layer.is_linear), None
@@ -86,7 +94,8 @@ def _run_layers(
     positions = _positions(attention, h.shape[1]) if attention is not None else None
     defer = language.hc_fused.write_enabled()
     write = None
-    for layer, c in zip(layers, cache):
+    for i, (layer, c) in enumerate(zip(layers, cache), first):
+        sink = [] if capture is not None and i - 1 in capture.layers else None
         h = layer(
             h,
             tokens,
@@ -95,7 +104,10 @@ def _run_layers(
             position_ids=positions,
             write=write,
             defer_write=defer,
+            attention_sink=sink,
         )
+        if sink:
+            capture.take(i - 1, sink[0])
         if defer:
             h, write = h[0], h[1:]
     return h if write is None else language._hc_write(h, *write)
@@ -245,6 +257,7 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
 class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
+    captures_layers = True
 
     def layer_count(self, lm: Any) -> int:
         return len(_layers(lm))
@@ -365,11 +378,11 @@ class Qwen4ExpAdapter(StageAdapter):
         before = {i: c.offset for i, c in enumerate(cache) if _is_qsa(c)}
         h = lm.model.embed_tokens(tokens)
         h = mx.tile(h, (1, 1, lm.model.args.hc_count))
-        h = _run_layers(lm, h, tokens, layers, cache)
+        h = _run_layers(lm, h, tokens, layers, cache, capture=capture)
         state: Arrays = {}
         for i, c in enumerate(cache):
             state.update(_cache_state(i, c, before.get(i)))
-        mx.eval(h, list(state.values()))
+        mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
         return {"h": h}, state
 
     def run_rest(
@@ -384,7 +397,9 @@ class Qwen4ExpAdapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:])
+        h = _run_layers(
+            lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:], k, capture
+        )
         host_ref = getattr(lm.model, "_omlx_mtp_prime_host", None)
         host = host_ref() if host_ref is not None else None
         if host is None or not prompt_priming.capture_eligible(host, cache):

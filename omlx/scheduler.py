@@ -7445,10 +7445,8 @@ class Scheduler:
                     self, state.request, Scheduler._prefill_start(state)
                 )
             if part.start + part.size > window_start:
-                capture = Capture(
-                    [i for i in layers if i >= helper.layers],
-                    max(0, window_start - part.start),
-                )
+                # A family may tap a layer from the next one, on this side.
+                capture = Capture(list(layers), max(0, window_start - part.start))
         if "next_prefill_tokens" in chunk_kwargs:
             # The grid is exact, unlike the throttled estimate.
             chunk_kwargs["next_prefill_tokens"] = helper.next_size()
@@ -7488,7 +7486,7 @@ class Scheduler:
             drafter.seed_request(
                 state.request.request_id,
                 [
-                    capture.out[i] if i >= helper.layers else part.boundary[f"cap.{i}"]
+                    capture.out[i] if i in capture.out else part.boundary[f"cap.{i}"]
                     for i in helper.capture[0]
                 ],
                 Scheduler._prefill_start(state) + part.start + capture.start,
