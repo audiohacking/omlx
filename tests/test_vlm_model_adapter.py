@@ -776,7 +776,7 @@ class TestPerRequestMRoPEDecode:
         """A scheduler-proven text request keeps (1, T) positions through decode and MTP verify steps."""
         import omlx.models.vlm as vlm_module
 
-        monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda: 0)
+        monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda rows: 0)
         import mlx.core as mx
 
         from omlx.models.vlm import VLMModelAdapter
@@ -801,7 +801,7 @@ class TestPerRequestMRoPEDecode:
         """Unproven requests and batched steps keep the fail-closed (3, B, T) form."""
         import omlx.models.vlm as vlm_module
 
-        monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda: 0)
+        monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda rows: 0)
         import mlx.core as mx
 
         from omlx.models.vlm import VLMModelAdapter
@@ -847,7 +847,7 @@ class TestPerRequestMRoPEDecode:
         from omlx.models.vlm import VLMModelAdapter
 
         monkeypatch.setattr(
-            vlm_module, "_step_text_positions_min_context", lambda: 65536
+            vlm_module, "_step_text_positions_min_context", lambda rows: 65536
         )
         vlm = self._make_qwen4_mrope_vlm_model()
         adapter = VLMModelAdapter(vlm)
@@ -878,6 +878,7 @@ class TestPerRequestMRoPEDecode:
         the gathered crossover otherwise."""
         import mlx.core as mx
 
+        import omlx.models.vlm as vlm_module
         from omlx.models.vlm import VLMModelAdapter
         from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
@@ -895,8 +896,22 @@ class TestPerRequestMRoPEDecode:
             adapter(mx.zeros((1, 4), dtype=mx.int32), cache=[cache_layer])
             return vlm.language_model.call_args.kwargs["position_ids"].shape
 
+        def row_shape(offset):
+            cache_layer.offset = offset
+            adapter.set_step_rope_deltas(mx.array([0.0]), uids=[7])
+            adapter(mx.zeros((1, 1), dtype=mx.int32), cache=[cache_layer])
+            return vlm.language_model.call_args.kwargs["position_ids"].shape
+
         monkeypatch.setattr(attn_fused, "rows_available", lambda: True)
+        monkeypatch.setattr(vlm_module, "is_nax_available", lambda: True)
         assert step_shape(130_000) == (3, 1, 4)
+
+        # Without tensor units a verify window switches later than a decode row.
+        monkeypatch.setattr(vlm_module, "is_nax_available", lambda: False)
+        assert step_shape(131_071) == (3, 1, 4)
+        assert step_shape(131_072) == (1, 4)
+        assert row_shape(32_767) == (3, 1, 1)
+        assert row_shape(32_768) == (1, 1)
 
         monkeypatch.setattr(attn_fused, "rows_available", lambda: False)
         assert step_shape(32_767) == (3, 1, 4)

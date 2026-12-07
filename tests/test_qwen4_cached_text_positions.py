@@ -26,7 +26,7 @@ def test_complete_text_cache_hit_keeps_gathered_decode_and_verify(cached_tokens,
     monkeypatch.setattr(
         vlm_module,
         "_step_text_positions_min_context",
-        lambda: vlm_module._GATHERED_STEP_MIN_CONTEXT,
+        lambda rows: vlm_module._GATHERED_STEP_MIN_CONTEXT,
     )
     scheduler = _make_scheduler()
     request = _make_request("cached-text", 40001)

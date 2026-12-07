@@ -27,6 +27,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.cache import RotatingKVCache
 
+from ..custom_kernels.quant_matmul.fast import is_nax_available
 from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
@@ -35,20 +36,28 @@ logger = logging.getLogger(__name__)
 # Cached tokens below which decode/verify rows keep rank-three positions (the
 # masked QSA path): _GATHERED_STEP_MIN_CONTEXT, the M5 Max crossover for the
 # gathered arms (~12k serial, higher for MTP) -- unless Qwen4's fused attention
-# rows run on this GPU: the masked path is then faster at every context (M5
-# Ultra, 16K-128K) and bit-identical to the unfused MLX ops, so steps never
-# switch.
+# rows run on a GPU with tensor units: the masked path is then faster at every
+# context (M5 Ultra, 16K-128K) and bit-identical to the unfused MLX ops, so
+# steps never switch. Without tensor units (M3 Ultra) one-row steps take the
+# gathered arms from _GATHERED_STEP_MIN_CONTEXT (+8% at 32K, +27% at 1M) and
+# verify windows from _GATHERED_VERIFY_MIN_CONTEXT (DFlash: -4% at 64K, +6% at
+# 128K, +40% at 1M).
 _GATHERED_STEP_MIN_CONTEXT = 32768
+_GATHERED_VERIFY_MIN_CONTEXT = 131072
 
 
-def _step_text_positions_min_context() -> float:
-    """Cached tokens from which a text-proven Qwen4 step takes rank-two
-    positions (the gathered QSA arms); infinite while fused attention rows run."""
+def _step_text_positions_min_context(rows: int) -> float:
+    """Cached tokens from which a text-proven Qwen4 step of ``rows`` rows takes
+    rank-two positions (the gathered QSA arms)."""
     try:
         from mlx_vlm.models.qwen4_exp import attn_fused
     except ImportError:
         return _GATHERED_STEP_MIN_CONTEXT
-    return float("inf") if attn_fused.rows_available() else _GATHERED_STEP_MIN_CONTEXT
+    if not attn_fused.rows_available():
+        return _GATHERED_STEP_MIN_CONTEXT
+    if is_nax_available():
+        return float("inf")
+    return _GATHERED_STEP_MIN_CONTEXT if rows == 1 else _GATHERED_VERIFY_MIN_CONTEXT
 
 
 class PrefillReadyRotatingKVCache(RotatingKVCache):
@@ -709,7 +718,7 @@ class VLMModelAdapter(nn.Module):
                     step_text_positions
                     and is_qwen4_exp_model_type(self.model_type)
                     and isinstance(offsets, (int, float))
-                    and offsets >= _step_text_positions_min_context()
+                    and offsets >= _step_text_positions_min_context(seq_len)
                 )
                 base_offsets = None
                 if isinstance(offsets, mx.array):

@@ -231,3 +231,27 @@ def test_portable_qsa_flattened_gemm_is_exactly_the_broadcast_reference(dtype):
     actual = qsa_fast._portable_indexer_scores(queries, pooled, 128)
     mx.eval(actual, expected)
     assert mx.array_equal(actual, expected).item()
+
+
+def test_float32_bank_follows_the_bank_through_growth_and_trim():
+    cache = language.QSAKVCache()
+    raw = mx.random.normal((1, 8200, 8)).astype(mx.bfloat16)
+
+    def banks():
+        bank = cache.pooled_indexer_keys(4, lambda x: x, _identity_rope)
+        twin = cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, float32=True)
+        return bank, twin
+
+    _append(cache, raw, 0, 4100)
+    bank, twin = banks()
+    assert twin.dtype == mx.float32 and twin.shape == bank.shape == (1, 1025, 8)
+    assert mx.array_equal(twin, bank.astype(mx.float32)).item()
+
+    # Past the bank's capacity, then a rollback into a block written before.
+    _append(cache, raw, 4100, 8194)
+    banks()
+    cache.trim(10)
+    _append(cache, raw[:, ::-1], 8184, 8200)
+    bank, twin = banks()
+    assert twin.shape == bank.shape == (1, 2050, 8)
+    assert mx.array_equal(twin, bank.astype(mx.float32)).item()
