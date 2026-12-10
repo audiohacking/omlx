@@ -48,6 +48,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
+from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -159,6 +160,9 @@ PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
 _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
+SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+STRICT_THINKING_VERSION = (1, 7, 8)
+NVFP4_KV_VERSION = (1, 8, 0)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -297,7 +301,7 @@ SPLASH_DRAFT_REPOS = {
     "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
     "Flint": "incoai/Flint-DFlash2",
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
-    _QWEN4_FAMILY: "RadixArk/Qwen4-35B-A3B-Dflash2",
+    _QWEN4_FAMILY: "incoai/Qwen4-35B-A3B-DFlash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
@@ -352,6 +356,18 @@ class SplashBinary:
     @property
     def accepts_max_concurrent_requests(self) -> bool:
         return self.version_tuple >= MAX_CONCURRENT_REQUESTS_VERSION
+
+    @property
+    def accepts_sparse_kv_memory(self) -> bool:
+        return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_strict_thinking(self) -> bool:
+        return self.version_tuple >= STRICT_THINKING_VERSION
+
+    @property
+    def accepts_nvfp4_kv(self) -> bool:
+        return self.version_tuple >= NVFP4_KV_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -679,6 +695,19 @@ class SplashTarget:
             return self.native_context
         return SPLASH_YARN_CONTEXT
 
+    def kv_format_for(self, requested: str) -> str:
+        """``requested`` when Splash starts this model with it, else ``int8``.
+
+        Splash stops on every family but Qwen4-35B-A3B under ``nvfp4``, the
+        4-bit KV that model was trained with, and on every launcher before
+        1.8.0.
+        """
+        if requested == "nvfp4" and (
+            self.family != _QWEN4_FAMILY or not self.binary.accepts_nvfp4_kv
+        ):
+            return "int8"
+        return requested
+
 
 def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
     if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
@@ -852,8 +881,12 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
+    if kv_format == "bf16":
+        return values * 2
     # int8 pages carry one 1-byte scale per 64 values.
-    return values * 2 if kv_format == "bf16" else values + values // 64
+    if kv_format == "int8":
+        return values + values // 64
+    return values // 2 + values // 16
 
 
 def splash_memory_estimate(
@@ -1328,6 +1361,8 @@ class SplashOptions:
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
     max_concurrent_requests: int | None = None
+    sparse_kv_memory_bytes: int = 0
+    strict_thinking: bool = False
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1353,6 +1388,7 @@ class SplashEngine(BaseEngine):
     ) -> None:
         self._path = Path(model_name)
         self._target = target
+        self._model_id = model_id
         self._repo_id = splash_repo_id(model_id)
         self._hub_dir = hub_dir
         self._options = options
@@ -1492,6 +1528,8 @@ class SplashEngine(BaseEngine):
             command += ["--max-memory", str(options.max_memory_bytes)]
         if not options.ane_prefill:
             command.append("--disable-ane")
+        if options.strict_thinking and self._target.binary.accepts_strict_thinking:
+            command.append("--strict-thinking")
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
@@ -1500,6 +1538,11 @@ class SplashEngine(BaseEngine):
                 "--max-concurrent-requests",
                 str(options.max_concurrent_requests),
             ]
+        if (
+            options.sparse_kv_memory_bytes > 0
+            and self._target.binary.accepts_sparse_kv_memory
+        ):
+            command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",
@@ -1529,6 +1572,7 @@ class SplashEngine(BaseEngine):
             base_url=self._base_url,
             headers={"Authorization": f"Bearer {self._api_key}"},
             timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
         )
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
@@ -1698,6 +1742,7 @@ class SplashEngine(BaseEngine):
         }
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
+        tracker = get_prefill_tracker()
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
         self._live[request_id] = live
         self._active += 1
@@ -1715,23 +1760,39 @@ class SplashEngine(BaseEngine):
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
+                        tracker.update(
+                            request_id,
+                            live.processed_tokens - live.cached_tokens,
+                            live.prompt_tokens - live.cached_tokens,
+                            self._model_id,
+                            extra={
+                                "prompt_tokens": live.prompt_tokens,
+                                "cached_tokens": live.cached_tokens,
+                                "prefill_started_at": time.monotonic()
+                                - live.prefill_ms / 1000,
+                            },
+                        )
                     for choice in chunk.get("choices") or []:
                         piece, produced = state.add_choice(choice)
                         if not produced:
                             continue
                         live.add_tokens(self._count_tokens(piece), time.monotonic())
+                        tracker.remove(request_id)
                         now = time.perf_counter()
                         state.first_token_at = state.first_token_at or now
                         yield GenerationOutput(
                             text=state.text,
                             new_text=piece,
                             finished=False,
+                            prompt_tokens=live.prompt_tokens,
+                            cached_tokens=live.cached_tokens,
                             first_token_at=state.first_token_at,
                             generated_at=now,
                         )
             yield self._final_output(state)
         finally:
             self._live.pop(request_id, None)
+            tracker.remove(request_id)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the
             # next poll; one refresh in flight is enough.
