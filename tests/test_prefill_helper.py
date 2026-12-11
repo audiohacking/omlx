@@ -575,12 +575,15 @@ def test_auto_split_balances_measured_speed():
     client.link_bps = 0.05
     assert session.pick_layers() == 0
     assert session.start("r", np.arange(4096), [4096], None) is None
-    # A helper that timed slow is not a slow link: it keeps a job, whose
-    # chunks correct the estimate.
+    # A helper timed slower than this Mac alone gets no job, also with a
+    # fixed layer count: the helper never makes a prompt slower.
     client.link_bps = 1.0
     session.observe(10, 2048, helper_s=10 * 2048 * 1000, host_s=10.1 * 2 * 2048)
-    assert session.pick_layers() == 1
+    assert session.pick_layers() == 0
     session.fixed_layers = 5
+    assert session.pick_layers() == 0
+    # Timed faster again, the fixed count is used as set.
+    session.unit_helper = 0.1
     assert session.pick_layers() == 5
     # A split that is faster once it runs can still lose a short prompt to
     # the wait for its first chunk: 4.5 s per token on the link here, against
