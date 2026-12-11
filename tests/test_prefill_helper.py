@@ -598,6 +598,15 @@ def test_auto_split_balances_measured_speed():
     assert quick.pick_layers([100]) == 0
 
 
+def test_prompts_below_the_measured_crossover_stay_on_this_mac():
+    session = PrefillHelperSession(
+        SimpleNamespace(info={}, alive=True), DSV41, None, 4, "helper", [1.0] * 10
+    )
+    assert not session.accepts(4096)
+    assert not session.accepts(8191)
+    assert session.accepts(8192)
+
+
 def test_auto_split_keeps_the_cost_of_a_split_out_of_this_mac_alone():
     link = SimpleNamespace(info={}, alive=True, link_bps=1.0, token_bytes={-1: 12.0})
     session = PrefillHelperSession(link, DSV41, None, 10, "helper", [1.0] * 10)

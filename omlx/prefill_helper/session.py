@@ -22,8 +22,11 @@ from .client import Chunk, HelperClient, HelperJob
 
 logger = logging.getLogger(__name__)
 
-# Shorter prompts finish locally before the first chunk would come back.
-MIN_TOKENS = 2048
+# Shorter prompts finish locally before the first chunk would come back:
+# M3 Ultra with a Strix Halo over Thunderbolt, time to first token alone vs
+# split, Qwen4-35B-A3B 1.4 vs 1.8 s at 4K and 2.9 vs 2.7 s at 8K, Inkling 2
+# Mini 2.2 vs 3.2 s at 4K and 4.6 vs 3.4 s at 8K.
+MIN_TOKENS = 8192
 # Short chunks (tails, block slivers) are dominated by fixed costs.
 _OBSERVE_TOKENS = 1024
 _EWMA = 0.5
