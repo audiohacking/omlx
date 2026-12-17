@@ -111,12 +111,13 @@ class PrefillHelperSession:
         ``grid`` is the prompt's chunk sizes. With it the choice also counts
         the wait for the first chunk, during which this Mac is idle.
         """
-        fixed = min(self.fixed_layers, self.layers) if self.fixed_layers else None
+        if self.fixed_layers:
+            return min(self.fixed_layers, self.layers)
         helper, host = self.unit_helper, self.unit_host
         if helper is None or host is None:
             # Until both Macs are timed the helper, usually the faster Mac,
             # takes all it holds; its first chunk times both.
-            return fixed or self.layers
+            return self.layers
         tokens, first = (sum(grid), grid[0]) if grid else (1, 0)
 
         def seconds(k: int, compute: float) -> float:
@@ -128,15 +129,15 @@ class PrefillHelperSession:
             pace = max(mine, rest, link)
             return first * (mine + link) + tokens * pace
 
-        best = fixed or min(range(1, self.layers + 1), key=lambda k: seconds(k, helper))
+        best = min(range(1, self.layers + 1), key=lambda k: seconds(k, helper))
         alone = tokens * host * self._work(0, len(self.work))
         if self.alone_ratio is None:
             alone *= 1 - _TIME_ALONE_BELOW
         else:
             alone *= self.alone_ratio
-        # A split timed slower than this Mac alone, by the helper, the link or
-        # this Mac's share, leaves the prompt here; so does a fixed count.
-        return 0 if seconds(best, helper) > alone else best
+        # Only the link takes the helper out. A helper that timed slow keeps
+        # a job, so its next chunks can correct the estimate.
+        return 0 if seconds(best, 0.0) > alone else best
 
     def observe(
         self,
