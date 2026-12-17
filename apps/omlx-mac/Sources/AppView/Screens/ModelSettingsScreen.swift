@@ -1637,7 +1637,7 @@ private struct PrefillAcceleratorGroup: View {
         switch vm.prefillHelperStatus?.state {
         case "ready", "working": return .running
         case "connecting", "starting", "copying", "needs_files": return .starting
-        case "offline", "stopped": return .custom(color: theme.amberDot, label: "", fillBg: true)
+        case "offline", "stopped", "asleep": return .custom(color: theme.amberDot, label: "", fillBg: true)
         case "error": return .error
         default: return .stopped
         }
@@ -1718,6 +1718,10 @@ private struct PrefillAcceleratorGroup: View {
             return String(localized: "settings.acceleration.prefill_helper.state.offline",
                           defaultValue: "\(name) is unreachable (\(reason)). Retrying.",
                           comment: "Prefill Accelerator status while the helper is unreachable")
+        case "asleep":
+            return String(localized: "settings.acceleration.prefill_helper.state.asleep",
+                          defaultValue: "\(name) unloaded the model while idle. The next long prompt wakes it.",
+                          comment: "Prefill Accelerator status after the helper unloaded an idle model")
         case "stopped":
             return status.reason.map { $0 + "." } ?? String(
                 localized: "settings.acceleration.prefill_helper.state.stopped",

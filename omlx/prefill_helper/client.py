@@ -163,6 +163,8 @@ class HelperClient:
         self.alive = True
         self.stopped_by_helper = False
         self.replaced_on_helper = False
+        # The helper unloaded the model after a quiet spell; a prompt wakes it.
+        self.idle_on_helper = False
         # A job ran out of the helper's GPU memory and its prompt ran here.
         self.out_of_memory = False
         # Measured on received chunks: the link's bytes per second, and the
@@ -240,6 +242,7 @@ class HelperClient:
                 if meta.get("op") == "stopped":
                     self.stopped_by_helper = True
                     self.replaced_on_helper = bool(meta.get("replaced"))
+                    self.idle_on_helper = bool(meta.get("idle"))
                     self._fail("stopped on the helper Mac")
                     return
                 if meta.get("op") == "error" and meta.get("out_of_memory"):

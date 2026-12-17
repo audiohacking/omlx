@@ -1224,6 +1224,18 @@ def test_manager_retries_a_lost_helper_but_not_a_stopped_one(tmp_path, monkeypat
     attached[-1].client.close()
     status = _wait_state(manager, "stopped", reason="now helping another model")
     assert status["reason"] == "M5max is now helping another model"
+    # Unloaded while idle: sleeps without retrying; a long prompt wakes it.
+    manager.retry()
+    _wait_state(manager, "ready")
+    attached[-1].client.stopped_by_helper = True
+    attached[-1].client.idle_on_helper = True
+    attached[-1].client.close()
+    _wait_state(manager, "asleep")
+    time.sleep(0.3)
+    assert manager.status()["state"] == "asleep" and len(fake.servers) == 4
+    manager.retry_if_offline()
+    _wait_state(manager, "ready")
+    assert len(fake.servers) == 5
     manager.close()
 
 

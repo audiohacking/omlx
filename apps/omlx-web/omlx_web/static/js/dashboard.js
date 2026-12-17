@@ -3461,6 +3461,8 @@
                     }
                     case 'offline':
                         return t('offline').replace('{name}', name).replace('{reason}', s.reason || '');
+                    case 'asleep':
+                        return t('asleep').replace('{name}', name);
                     case 'stopped':
                         return s.reason ? s.reason + '.' : t('stopped');
                     case 'error':

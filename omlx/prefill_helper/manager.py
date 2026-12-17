@@ -643,7 +643,10 @@ class PrefillHelperManager:
                     Path(self.model_path).name,
                     status.get("reason") or state,
                 )
-            if (
+            if state == "asleep" and self._commands.empty():
+                # The helper unloaded while idle: this prompt wakes it.
+                self._commands.put(("retry",))
+            elif (
                 state == "offline"
                 and time.time() - status["since"] >= _RETRY_ON_USE_S
                 and self._commands.empty()
@@ -735,9 +738,14 @@ class PrefillHelperManager:
                 name = self._session.name
                 stopped = self._session.client.stopped_by_helper
                 replaced = self._session.client.replaced_on_helper
+                idle = self._session.client.idle_on_helper
                 reason = self._session.last_error or "the connection was lost"
                 self._teardown()
-                if stopped:
+                if idle:
+                    # Nothing retries until a long prompt wakes it.
+                    attempt = 0
+                    self._set("asleep", node_id=self.node_id)
+                elif stopped:
                     # The user stopped it on that Mac; do not start it again.
                     wanted = False
                     self._set(

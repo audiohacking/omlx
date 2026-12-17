@@ -1409,6 +1409,7 @@
   "modal.model_settings.prefill_helper_state_last_prompt": "last prompt {tokens} tokens in {seconds}s",
   "modal.model_settings.prefill_helper_state_out_of_memory": "ran out of GPU memory for a prompt",
   "modal.model_settings.prefill_helper_state_offline": "{name} is unreachable ({reason}). Retrying.",
+  "modal.model_settings.prefill_helper_state_asleep": "{name} unloaded the model while idle. The next long prompt wakes it.",
   "modal.model_settings.prefill_helper_state_stopped": "Stopped.",
   "modal.model_settings.prefill_helper_state_error": "The helper could not start.",
   "modal.model_settings.prefill_helper_state_unloaded": "Starts when this model is loaded.",
