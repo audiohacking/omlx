@@ -45,6 +45,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -262,6 +263,7 @@ from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
+from .utils.tokenizer import resolve_vocab_size
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1173,11 +1175,7 @@ async def distributed_unavailable_handler(
 
 def _prefill_memory_error_detail(exc: PrefillMemoryExceededError) -> str:
     if isinstance(exc, PrefillMemoryAbortedError):
-        # This request was admitted and then killed mid-prefill, so "rejected
-        # this prompt" would be wrong. The message already names usage, the
-        # watermark and the binding ceiling with its own advice, so the
-        # generic ladder below is not appended.
-        return f"oMLX memory guard aborted this request mid-prefill: {str(exc)}"
+        return f"oMLX memory guard: {str(exc)}"
     return (
         "oMLX prefill memory guard rejected this prompt: "
         f"{str(exc)} "
@@ -1336,6 +1334,9 @@ class DebugRequestLoggingMiddleware:
             scope["type"] != "http"
             or not logger.isEnabledFor(5)
             or scope.get("method") != "POST"
+            or scope["path"].startswith(
+                ("/admin/", scope.get("root_path", "") + "/admin/")
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -1346,10 +1347,6 @@ class DebugRequestLoggingMiddleware:
         }
         content_type = headers.get("content-type", "")
         if not _is_textual_body(content_type):
-            # Multipart / binary uploads (audio files can be 100 MB):
-            # dumping the raw bytes garbles the terminal and buffering
-            # the whole body just for logging wastes memory — log a
-            # summary and stream the body through untouched.
             logger.log(
                 5,
                 "Incoming %s %s — body: <%s, %s bytes omitted>",
@@ -1361,7 +1358,6 @@ class DebugRequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Read and cache the request body for logging
         body_parts = []
         while True:
             message = await receive()
@@ -1378,7 +1374,6 @@ class DebugRequestLoggingMiddleware:
             body.decode("utf-8", errors="replace"),
         )
 
-        # Replay cached body for inner app, then forward real receive
         body_sent = False
 
         async def cached_receive():
@@ -1392,6 +1387,7 @@ class DebugRequestLoggingMiddleware:
 
 
 _DISCONNECT_SIGNAL_SCOPE_KEY = "omlx.client_disconnect_signal"
+_CLIENT_WRITE_STALL_S = 60.0
 _disconnect_callback_tasks: set[asyncio.Task] = set()
 
 
@@ -1453,7 +1449,11 @@ class _ClientDisconnectSignal:
 
 
 class ClientDisconnectTrackingMiddleware:
-    """Record ``http.disconnect`` before competing ASGI consumers receive it."""
+    """Record ``http.disconnect`` before competing ASGI consumers receive it.
+
+    A client that stops reading counts as disconnected once one response write
+    stays blocked for ``_CLIENT_WRITE_STALL_S``.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1465,14 +1465,32 @@ class ClientDisconnectTrackingMiddleware:
 
         signal = _ClientDisconnectSignal()
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
+        stalled = False
 
         async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message.get("type") == "http.disconnect":
                 signal.disconnect()
             return message
 
-        await self.app(scope, tracked_receive, send)
+        async def tracked_send(message):
+            nonlocal stalled
+            if stalled:
+                return
+            try:
+                async with asyncio.timeout(_CLIENT_WRITE_STALL_S):
+                    await send(message)
+            except TimeoutError:
+                stalled = True
+                logger.warning(
+                    "Client stopped reading for %.0fs, treating it as disconnected",
+                    _CLIENT_WRITE_STALL_S,
+                )
+                signal.disconnect()
+
+        await self.app(scope, tracked_receive, tracked_send)
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
@@ -2164,6 +2182,48 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
     return {"no_repeat_ngram_size": size, "ngram_window": window}
 
 
+_MAX_LOGIT_BIAS_ENTRIES = 300
+
+
+def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]]:
+    raw = getattr(request, "logit_bias", None)
+    if not raw:
+        return {}
+    if len(raw) > _MAX_LOGIT_BIAS_ENTRIES:
+        raise InvalidRequestError(
+            f"logit_bias names {len(raw)} tokens; at most {_MAX_LOGIT_BIAS_ENTRIES} are allowed.",
+            field="logit_bias",
+        )
+    vocab_size = resolve_vocab_size(
+        getattr(engine, "_vlm_model", None) or getattr(engine, "_model", None)
+    )
+    bias: dict[int, float] = {}
+    for key, value in raw.items():
+        if not (key.isascii() and key.isdigit()):
+            raise InvalidRequestError(
+                f"logit_bias key {key!r} is not a non-negative integer token id.",
+                field="logit_bias",
+            )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not -100.0 <= float(value) <= 100.0
+        ):
+            raise InvalidRequestError(
+                f"logit_bias value for token {key!r} must be between -100 and 100.",
+                field="logit_bias",
+            )
+        token_id = int(key)
+        if vocab_size is not None and token_id >= vocab_size:
+            raise InvalidRequestError(
+                f"logit_bias token id {token_id} is out of range for vocabulary size {vocab_size}.",
+                field="logit_bias",
+            )
+        bias[token_id] = float(value)
+    return {"logit_bias": bias}
+
+
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
@@ -2187,15 +2247,15 @@ def _specprefill_kwargs(
     }
 
 
-# `off` keeps a one-shot request out of the prefix cache; lookups still run.
-_CACHE_STORE_HEADER = "X-oMLX-Cache-Store"
-
-
-def _cache_store_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
+def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
     if http_request is None:
         return {}
-    value = http_request.headers.get(_CACHE_STORE_HEADER, "").strip().lower()
-    return {"skip_cache_store": True} if value == "off" else {}
+    headers = http_request.headers
+    if headers.get("X-oMLX-Cache", "").strip().lower() == "off":
+        return {"bypass_prefix_cache": True}
+    if headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
+        return {"skip_cache_store": True}
+    return {}
 
 
 def get_model_settings_for_request(model_id: str | None):
@@ -2503,7 +2563,7 @@ def _prepare_chat_prompt_for_request(
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
-        return len(prepared[1]), prepared
+        return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -4460,7 +4520,8 @@ async def create_systemone(
 
     TypeSafe System One compatible endpoint. Every answer carries a
     probability for each option of a ``noul`` (yes/no), ``choice`` or
-    ``score`` question.
+    ``score`` question. With d1, a ``text`` question returns an extracted
+    span and a probability that the value was found.
 
     Example request:
     ```json
@@ -4485,9 +4546,12 @@ async def create_systemone(
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
+    reads_text = any(question.type == "text" for question in request.questions.values())
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if reads_text and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
@@ -4508,6 +4572,8 @@ async def create_systemone(
                 )
 
         else:
+            if reads_text:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
@@ -4747,6 +4813,7 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        logit_bias_kwargs = _parse_logit_bias(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
 
@@ -4797,8 +4864,9 @@ async def create_completion(
                                 resolved_model=resolved_model,
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
-                                skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                                cache_kwargs=_cache_kwargs(http_request),
                                 compiled_grammar=compiled_grammar,
+                                logit_bias=logit_bias_kwargs.get("logit_bias"),
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
@@ -4869,7 +4937,8 @@ async def create_completion(
             gen_kwargs.update(_ignore_eos_kwargs(request))
             if compiled_grammar is not None:
                 gen_kwargs["compiled_grammar"] = compiled_grammar
-            gen_kwargs.update(_cache_store_kwargs(http_request))
+            gen_kwargs.update(logit_bias_kwargs)
+            gen_kwargs.update(_cache_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
             )
@@ -5263,6 +5332,7 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
+        logit_bias_kwargs = _parse_logit_bias(request, engine)
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
         )
@@ -5382,7 +5452,8 @@ async def create_chat_completion(
             chat_kwargs["repetition_context_size"] = repetition_context_size
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
         chat_kwargs.update(_ignore_eos_kwargs(request))
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(logit_bias_kwargs)
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Add seed for reproducible generation (best-effort)
@@ -6316,8 +6387,9 @@ async def stream_completion(
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
     compiled_grammar=None,
+    logit_bias: dict[int, float] | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6376,8 +6448,9 @@ async def stream_completion(
     gen_kwargs.update(_ignore_eos_kwargs(request))
     if compiled_grammar is not None:
         gen_kwargs["compiled_grammar"] = compiled_grammar
-    if skip_cache_store:
-        gen_kwargs["skip_cache_store"] = True
+    if logit_bias:
+        gen_kwargs["logit_bias"] = logit_bias
+    gen_kwargs.update(cache_kwargs or {})
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
@@ -6539,7 +6612,7 @@ def _render_chat_prompt_for_thinking_detection(
 ) -> tuple[str, list[int] | None]:
     prepared = kwargs.get("_prepared_prompt")
     if prepared is not None:
-        return prepared
+        return prepared[0], prepared[1]
     tokenizer = getattr(engine, "tokenizer", None)
     if tokenizer is None:
         return "", None
@@ -8364,7 +8437,7 @@ async def create_anthropic_message(
             native_reasoning=prompt.native_reasoning,
             chat_template_kwargs=merged_ct_kwargs,
         )
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Validate context window before sending to model
@@ -9191,7 +9264,7 @@ async def create_response(
             ),
             chat_template_kwargs=merged_ct_kwargs,
         )
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse

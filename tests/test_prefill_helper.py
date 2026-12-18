@@ -1,5 +1,6 @@
 """Prefill Accelerator: a split prefill must match the whole-model prefill."""
 
+import collections
 import itertools
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +36,7 @@ from test_scheduler_chunked_prefill import (
 )
 
 from omlx.cluster.transport import HostInterfaces, InterfaceAddress
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
@@ -661,11 +664,6 @@ def test_job_uses_fewer_layers_than_the_helper_holds():
     _assert_same_cache(reference, cache)
 
 
-# ---------------------------------------------------------------------------
-# Launcher: the file probe runs on the helper with stdlib Python only.
-# ---------------------------------------------------------------------------
-
-
 _REMOTE = HelperTarget("node", "M5max", "me@10.0.0.2", "10.0.0.2", "thunderbolt")
 
 
@@ -680,7 +678,11 @@ def _remote(home):
         command = argv[-1]
         return subprocess.run(
             ["/bin/sh", "-c", command],
-            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            env={
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            },
             **kwargs,
         )
 
@@ -711,6 +713,26 @@ def test_probe_finds_an_existing_copy_or_lists_missing_files(tmp_path):
     assert result["copy"] == str(tmp_path / ".omlx/prefill-helper/models/Model-oQ3e")
     assert sorted(result["missing"]) == sorted(files)
     assert result["free"] > 0
+
+
+def test_probe_finds_the_hf_cache_copy_not_another_model_of_the_same_size(tmp_path):
+    hub = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot = hub / "models--Jundot--Model-oQ3e" / "snapshots" / "a673593"
+    other = tmp_path / "Models" / "Another-4bit"
+    for folder in (snapshot, other):
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        mx.save_safetensors(
+            str(folder / "model-00001.safetensors"),
+            {"w": mx.ones((2, 2))},
+            metadata={"format": "mlx"},
+        )
+    files = {path.name: path.stat().st_size for path in snapshot.iterdir()}
+    (tmp_path / ".omlx").mkdir()
+    (tmp_path / ".omlx" / "settings.json").write_text(
+        json.dumps({"model": {"model_dirs": [str(tmp_path / "Models")]}})
+    )
+    assert _probe(tmp_path, files)["found"] == str(snapshot)
 
 
 def test_other_copies_are_listed_and_deleted_but_never_the_running_one(tmp_path):
@@ -884,6 +906,7 @@ class _FakeLauncher:
         host_name,
         warm_tokens,
         a8_min_tokens=None,
+        activation_fp16=False,
     ):
         self.launched.append(layers)
         if self.fits is not None and layers > self.fits:
@@ -894,7 +917,11 @@ class _FakeLauncher:
             )
         listener, thread = _serve(_helper_model(tiny(), layers), layers)
         server = SimpleNamespace(
-            listener=listener, thread=thread, layers=layers, a8=a8_min_tokens
+            listener=listener,
+            thread=thread,
+            layers=layers,
+            a8=a8_min_tokens,
+            fp16=activation_fp16,
         )
         self.servers.append(server)
         return SimpleNamespace(
@@ -1014,7 +1041,12 @@ def test_a_helper_started_during_the_load_is_taken_over_not_started_twice(
     tmp_path,
 ):
     fake = _FakeLauncher(None)
-    launch = {"model_type": "deepseek_v41", "warm_tokens": 8, "a8_min_tokens": None}
+    launch = {
+        "model_type": "deepseek_v41",
+        "warm_tokens": 8,
+        "a8_min_tokens": None,
+        "activation_fp16": False,
+    }
     adapter = _PlanAdapter()
     manager_module.prepare(
         "/models/z", adapter, "node-1", None, launch=launch, launcher=fake
@@ -1295,6 +1327,36 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     assert fake.servers[-1].a8 == 256
     assert (attached[-1].unit_helper, attached[-1].unit_host) != measured
     a8.close()
+
+
+def test_helper_follows_the_hosts_float16_activations_choice(tmp_path):
+    attached = []
+    fake = _FakeLauncher(None)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None, None, True)
+    _wait_state(manager, "ready")
+    assert fake.servers[-1].fp16 is True
+    manager.configure("node-1", None, None, False)
+    _wait_until(lambda: len(fake.servers) == 2, "the helper did not restart")
+    assert fake.servers[-1].fp16 is False
+    _wait_state(manager, "ready")
+    manager.close()
+
+
+def test_helper_follows_the_hosts_recast_not_its_setting():
+    configured = []
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._prefill_helper = SimpleNamespace(configure=lambda *a: configured.append(a))
+    engine._vlm_model = SimpleNamespace()
+    settings = SimpleNamespace(
+        prefill_helper_node_id="node-1",
+        prefill_helper_layers=None,
+        activation_fp16_enabled=True,
+    )
+    engine.configure_prefill_helper(settings)
+    engine._vlm_model._omlx_fp16_recast = True
+    engine.configure_prefill_helper(settings)
+    assert [call[3] for call in configured] == [False, True]
 
 
 # ---------------------------------------------------------------------------
@@ -1677,22 +1739,34 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     listener.close()
 
 
-def test_agent_searches_trellis_tiles_on_a_helper_daemon(tmp_path, monkeypatch):
+def test_agent_streams_trellis_chunks_to_a_helper_daemon(tmp_path, monkeypatch):
     events = []
     listener = _fake_daemon(tmp_path, events)
     me = SimpleNamespace(node_id="studio")
     monkeypatch.setattr(agent, "get_node_identity", lambda: me)
-    monkeypatch.setattr(agent, "_SEARCH_TILES", 4)
     port = listener.getsockname()[1]
     target = agent.AgentTarget("helper", "nvidia1", "127.0.0.1", "ethernet", port, _KEY)
     search = agent.open_trellis_search(target)
-    tiles = np.random.default_rng(0).standard_normal((10, 64, 4)).astype(np.float32)
-    states, fine = search.search(tiles, "t4")
-    assert np.array_equal(states, tiles.view(np.uint32)[:, :, 0])
-    assert np.array_equal(fine, states ^ 1) and search.gpus == 2
-    assert [m["id"] for op, m in events if op == "trellis_search"] == [0, 1, 2]
+    tiles = np.random.default_rng(1).standard_normal((20, 64, 4)).astype(np.float32)
+    chunks = [(k, tiles[4 * k : 4 * k + 4]) for k in range(5)]
+    taken, answered, ahead = [], [], []
+
+    def take():
+        if not chunks:
+            return None
+        taken.append(chunks[0][0])
+        ahead.append(len(taken) - len(answered))
+        return chunks.pop(0)
+
+    for key, states, fine in search.search_stream(take, "t4", depth=2):
+        answered.append(key)
+        want = tiles[4 * key : 4 * key + 4].view(np.uint32)[:, :, 0]
+        assert np.array_equal(states, want) and np.array_equal(fine, states ^ 1)
+    assert answered == [0, 1, 2, 3, 4] and max(ahead) == 2 and search.gpus == 2
+    assert [m["id"] for op, m in events if op == "trellis_search"] == [0, 1, 2, 3, 4]
+    chunks = [(0, tiles[:4])]
     with pytest.raises(launcher.LaunchError, match="malformed"):
-        search.search(tiles, "t2")
+        list(search.search_stream(take, "t2"))
     search.close()
     listener.close()
 
@@ -1772,14 +1846,21 @@ class _FakeSearch:
     def __init__(self, node_id, fails=(), codes=("t2", "t4")):
         self.node_id = self.name = node_id
         self.gpus, self.fails, self.calls, self.closed = 1, fails, [], False
-        self.codes = codes
+        self.codes, self.peers = codes, ()
+        self.took = collections.defaultdict(threading.Event)
 
-    def search(self, tiles, code):
-        assert tiles.any(axis=(1, 2)).all()
-        self.calls.append(len(tiles))
-        if code in self.fails:
-            raise launcher.LaunchError("worker timed out")
-        return _searched(tiles)
+    def search_stream(self, take, code):
+        while (item := take()) is not None:
+            key, tiles = item
+            assert tiles.any(axis=(1, 2)).all()
+            self.calls.append(len(tiles))
+            self.took[code].set()
+            for peer in self.peers:
+                assert peer.took[code].wait(10), f"{peer.name} took no chunk"
+            if code in self.fails:
+                take()
+                raise launcher.LaunchError("worker timed out")
+            yield (key, *_searched(tiles))
 
     def close(self):
         self.closed = True
@@ -1790,12 +1871,19 @@ def _searched(tiles):
     return states, states ^ 1
 
 
-def _split_search(monkeypatch, open_helper, *helpers):
-    monkeypatch.setattr(
-        remote_search.quantize,
-        "search_tiles",
-        lambda x, code: tuple(mx.array(a) for a in _searched(np.array(x))),
-    )
+def _split_search(monkeypatch, open_helper, *helpers, local=None):
+    def search_here(x, code):
+        x = np.array(x)
+        if local is not None:
+            local.append(len(x))
+        if x.any():
+            for helper in [h for h in split.helpers if code in h.codes]:
+                assert helper.took[code].wait(10), f"{helper.name} took no chunk"
+        return tuple(mx.array(a) for a in _searched(x))
+
+    monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
+    monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
+    monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
     split = remote_search.SplitSearch(open_helper, 2, delays=(0.0, 0.0, 0.0))
     split.helpers += helpers
     tiles = np.random.default_rng(3).standard_normal((40, 64, 4)).astype(np.float32)
@@ -1810,18 +1898,53 @@ def _split_search(monkeypatch, open_helper, *helpers):
     return split, run
 
 
-def test_oqh_split_search_shares_tiles_by_measured_rate(monkeypatch):
+def test_oqh_split_search_returns_every_chunk_a_failed_helper_took(monkeypatch):
+    mine, theirs = socket.socketpair()
+
+    def malformed():
+        with suppress(OSError, wire.ProtocolError):
+            while True:
+                meta, _ = wire.recv(theirs)
+                wire.send(theirs, {"op": "ok", "id": meta["id"]})
+
+    threading.Thread(target=malformed, daemon=True).start()
+    helper = agent.TrellisSearch("b", "b", mine, 1, ("t2",))
+    chunks = remote_search._Chunks(np.arange(8), 4)
+    take, second, returned = chunks.take, threading.Event(), threading.Event()
+    calls = []
+
+    def take_late():
+        calls.append(len(calls))
+        if len(calls) == 2:
+            second.set()
+            returned.wait(0.5)
+        return take()
+
+    chunks.take = take_late
+    reply = agent._reply
+    monkeypatch.setattr(agent, "_reply", lambda sock: second.wait(10) and reply(sock))
+    states = np.zeros((8, 64), np.uint32)
+    unfinished, error = remote_search.SplitSearch._serve(
+        helper, chunks, np.ones((8, 64, 4), np.float32), "t2", states, states.copy()
+    )
+    returned.set()
+    helper.close()
+    assert error is not None and sorted(unfinished) == list(range(8))
+
+
+def test_oqh_split_search_shares_chunks_between_this_mac_and_helpers(monkeypatch):
     with remote_search.helper_search(()) as search:
         assert search is None
     assert remote_search.quantize.Engine(search).search is (
         remote_search.quantize.search_tiles
     )
     a, b, old = _FakeSearch("a"), _FakeSearch("b"), _FakeSearch("old", codes=("t2",))
-    split, run = _split_search(monkeypatch, None, a, b, old)
-    run(20)
-    split.rates.update({("local", "t4"): 1.0, (a, "t4"): 2.0, (b, "t4"): 1.0})
+    a.peers, b.peers = (b,), (a,)
+    local = []
+    split, run = _split_search(monkeypatch, None, a, b, old, local=local)
     run()
-    assert (a.calls, b.calls, split.rates[a, "t4"]) == ([16], [8], 2.0)
+    taken = a.calls + b.calls + local[1:]
+    assert local[0] == 8 and sorted(taken) == [4] * 8 and a.calls and b.calls
     assert (old.calls, split.warnings) == (
         [],
         ["oQh search skips old for t4 tiles; update it"],
@@ -1841,14 +1964,12 @@ def test_oqh_split_search_reopens_a_failed_helper_in_the_background(monkeypatch)
 
     failing = _FakeSearch("b", fails=("t4",))
     split, run = _split_search(monkeypatch, reopen, failing)
-    split.rates["local", "t4"] = 1.0
     run()
     assert entered.wait(10) and failing.closed and split.helpers == []
     released.set()
     _wait_until(lambda: split.helpers == [reopened], "the helper did not rejoin")
-    split.rates["local", "t4"] = 1.0
     run()
-    assert reopened.calls == [32] and not split.warnings
+    assert reopened.calls and set(reopened.calls) == {4} and not split.warnings
     split.close()
 
 
@@ -1860,7 +1981,6 @@ def test_oqh_split_search_drops_a_helper_after_three_failed_reopens(monkeypatch)
         raise launcher.LaunchError(f"{node_id} does not answer.")
 
     split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
-    split.rates["local", "t4"] = 1.0
     run()
     _wait_until(lambda: split.warnings, "the helper was not dropped")
     assert (tries, split.helpers, len(split.warnings)) == (["b"] * 3, [], 1)
@@ -1878,7 +1998,6 @@ def test_oqh_split_search_drops_a_helper_that_keeps_failing_one_code(monkeypatch
     split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
     while not split.warnings and len(opened) < 10:
         for code in ("t2", "t4"):
-            split.rates["local", code] = 1.0
             run(code=code)
         step_ended.set()
         _wait_until(lambda: split.helpers or split.warnings, "b did not rejoin")
@@ -2232,6 +2351,22 @@ def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
     cache[2].index_position_ids = mx.broadcast_to(text[None], (3, *text.shape))
     sent = QWEN4.prefix_state(cache, 3)["2.ip"]
     np.testing.assert_array_equal(np.asarray(sent), np.asarray(text))
+
+
+def test_qwen4_prefix_of_a_quantized_cache_sends_dequantized_rows():
+    cache = type(_qwen4(4).make_cache()[2])()
+    cache.update_and_fetch(
+        mx.random.normal((1, 2, 9, 64)).astype(mx.bfloat16),
+        mx.random.normal((1, 2, 9, 64)).astype(mx.bfloat16),
+    )
+    cache.update_indexer(
+        mx.random.normal((1, 9, 8)).astype(mx.bfloat16),
+        mx.arange(9, dtype=mx.int32)[None],
+    )
+    cache = cache.to_quantized(group_size=64, bits=4)
+    sent = QWEN4.prefix_state([cache], 1)
+    keys = mx.dequantize(*(p[..., :9, :] for p in cache.keys), group_size=64, bits=4)
+    assert mx.array_equal(sent["0.k"], keys).item()
 
 
 # ---------------------------------------------------------------------------

@@ -46,7 +46,8 @@ from transformers import AutoTokenizer
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
-from ..oqh.format import is_oqh_config
+from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
+from ..oqh.format import TRELLIS_VERSION, is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
@@ -163,6 +164,8 @@ MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
+LORA_VERSION = (1, 8, 1)
+OQH_V2_VERSION = (1, 8, 2)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -287,6 +290,7 @@ _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
+_OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -368,6 +372,14 @@ class SplashBinary:
     @property
     def accepts_nvfp4_kv(self) -> bool:
         return self.version_tuple >= NVFP4_KV_VERSION
+
+    @property
+    def accepts_lora(self) -> bool:
+        return self.version_tuple >= LORA_VERSION
+
+    @property
+    def loads_oqh_v2(self) -> bool:
+        return self.version_tuple >= OQH_V2_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -616,9 +628,21 @@ def _is_nvfp4_or_fp8(quant_config: dict) -> bool:
     return False
 
 
-def _quantization_problem(config: dict, binary: SplashBinary) -> str:
+def _quantization_problem(config: dict, binary: SplashBinary, family: str) -> str:
     if is_oqh_config(config):
-        return "Splash does not read oQh weights"
+        block = config[_OQH_CONFIG_KEY]
+        version = block.get("version") if isinstance(block, dict) else None
+        if version != TRELLIS_VERSION:
+            return "Splash does not read oQh v1 weights"
+        if family not in _OQH_V2_FAMILIES:
+            return f"Splash does not read oQh v2 weights for {family}"
+        if not binary.loads_oqh_v2:
+            minimum = _version_text(OQH_V2_VERSION)
+            return (
+                f"{binary.label} {binary.version} does not read oQh v2 weights; "
+                f"Splash {minimum} or later is required"
+            )
+        return ""
     quant = config.get("quantization")
     if not isinstance(quant, dict):
         quant_config = config.get("quantization_config") or {}
@@ -750,7 +774,7 @@ def _check_model(
         ):
             return "Split GGUFs need Splash 1.4.0 or later"
     else:
-        problem = _quantization_problem(config, binary)
+        problem = _quantization_problem(config, binary, family)
         if problem:
             return problem
     tokenizer = _tokenizer_dir(path, family)
@@ -1363,6 +1387,7 @@ class SplashOptions:
     max_concurrent_requests: int | None = None
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
+    lora_adapter: str | None = None
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1383,7 +1408,7 @@ class SplashEngine(BaseEngine):
         model_id: str,
         target: SplashTarget,
         hub_dir: Path,
-        log_dir: Path,
+        log_dir: Path | None,
         options: SplashOptions,
     ) -> None:
         self._path = Path(model_name)
@@ -1396,7 +1421,9 @@ class SplashEngine(BaseEngine):
         self._client: httpx.AsyncClient | None = None
         self._base_url = ""
         self._api_key = secrets.token_urlsafe(32)
-        self._log_path = log_dir / (self._repo_id.replace("/", "--") + ".log")
+        self._log_path = (
+            log_dir / (self._repo_id.replace("/", "--") + ".log") if log_dir else None
+        )
         self._log_offset = 0
         self._active = 0
         self._requests = 0
@@ -1429,8 +1456,16 @@ class SplashEngine(BaseEngine):
         return self._vision
 
     @property
-    def log_path(self) -> Path:
+    def log_path(self) -> Path | None:
         return self._log_path
+
+    def _log_excerpt(self) -> str:
+        if self._log_path is None:
+            return "(logs are not saved to disk)"
+        return (
+            f"{_failure_summary(self._log_path, self._log_offset)} "
+            f"(log: {self._log_path})"
+        )
 
     @property
     def max_context_tokens(self) -> int | None:
@@ -1458,11 +1493,7 @@ class SplashEngine(BaseEngine):
         process = self._process
         if process is None or process.poll() is None:
             return None
-        return (
-            f"Splash exited with code {process.returncode}: "
-            f"{_failure_summary(self._log_path, self._log_offset)} "
-            f"(log: {self._log_path})"
-        )
+        return f"Splash exited with code {process.returncode}: {self._log_excerpt()}"
 
     @contextlib.contextmanager
     def outside_requests(self, count: int = 1):
@@ -1511,9 +1542,7 @@ class SplashEngine(BaseEngine):
             "--kv-format",
             options.kv_format,
         ]
-        # Splash defaults to auto; only an explicit bf16 needs the flag, and
-        # launchers before 1.6.1 would refuse to start on it.
-        if options.activations != "auto" and self._target.binary.accepts_activations:
+        if self._target.binary.accepts_activations:
             command += ["--activations", options.activations]
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]
@@ -1543,6 +1572,8 @@ class SplashEngine(BaseEngine):
             and self._target.binary.accepts_sparse_kv_memory
         ):
             command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
+        if options.lora_adapter:
+            command += ["--lora", options.lora_adapter]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",
@@ -1577,10 +1608,13 @@ class SplashEngine(BaseEngine):
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info("Splash: starting %s (log: %s)", " ".join(command), self._log_path)
-        with open(self._log_path, "ab") as log:
-            self._log_offset = log.tell()
+        with contextlib.ExitStack() as stack:
+            log = None
+            if self._log_path is not None:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                log = stack.enter_context(open(self._log_path, "ab"))
+                self._log_offset = log.tell()
             self._process = subprocess.Popen(
                 _watchdog_command(command),
                 stdout=log,
@@ -1642,9 +1676,7 @@ class SplashEngine(BaseEngine):
             if self._process.poll() is not None:
                 raise RuntimeError(
                     f"Splash exited with code {self._process.returncode} "
-                    f"while loading {self._path.name}: "
-                    f"{_failure_summary(self._log_path, self._log_offset)} "
-                    f"(log: {self._log_path})"
+                    f"while loading {self._path.name}: {self._log_excerpt()}"
                 )
             if await self._serves_model():
                 logger.info("Splash: serving %s at %s", self._repo_id, self._base_url)
@@ -1652,7 +1684,7 @@ class SplashEngine(BaseEngine):
             await asyncio.sleep(STARTUP_POLL_SECONDS)
         raise RuntimeError(
             f"Splash did not serve {self._path.name} within "
-            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path}"
+            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path or 'the server output'}"
         )
 
     async def stop(self) -> None:
@@ -1956,7 +1988,7 @@ class SplashEngine(BaseEngine):
             "splash_version": self._target.binary.version,
             "model_name": self.model_name,
             "server": self._base_url,
-            "log_path": str(self._log_path),
+            "log_path": str(self._log_path) if self._log_path else None,
             "running": self._process is not None and self._process.poll() is None,
             "requests": self._requests,
             "active_requests": self._active,

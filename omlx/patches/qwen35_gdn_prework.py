@@ -43,8 +43,9 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..lora_adapters import LoRALinear, lora_base
 from ..oqh.trellis import TrellisLinear
-from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -745,9 +746,21 @@ _QWEN4_VERIFY_PREAMBLE = """
     const uint state_offset = b * uint(HV * DV * DK) + head_state_offset;
 """
 
-_QWEN4_VERIFY_STEP_SOURCE = (
-    _QWEN4_VERIFY_PREAMBLE
-    + """
+_QWEN4_LIVE_STEPS = """
+    const uint live_steps = min(uint(S), uint(live_row_count[0]));
+"""
+
+
+def _qwen4_verify_step_source(steps: str, declare: str = "") -> str:
+    return (
+        _QWEN4_VERIFY_PREAMBLE
+        + declare
+        + _QWEN4_VERIFY_STEP_BODY.replace("__PREWORK_STEPS__", steps)
+    )
+
+
+_QWEN4_VERIFY_STEP_BODY = (
+    """
     conv_out += b * 3 * uint(C);
     window += b * (3 + uint(S)) * uint(C);
     out += b * uint(S) * uint(HV) * uint(DV);
@@ -758,13 +771,12 @@ _QWEN4_VERIFY_STEP_SOURCE = (
       state[i] = static_cast<float>(state_in[state_offset + i]);
     }
 """
-    + _QWEN4_VERIFY_PREWORK_BODY.replace("__PREWORK_STEPS__", "uint(S)")
-    .replace("__CONV_WRITE__", _QWEN4_VERIFY_CONV_WRITE)
+    + _QWEN4_VERIFY_PREWORK_BODY.replace("__CONV_WRITE__", _QWEN4_VERIFY_CONV_WRITE)
     .replace("__ROW_OUT__", _QWEN4_VERIFY_ROW_OUT)
     + """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg < uint(S)) {
+    if (sg < __PREWORK_STEPS__) {
         const uint t = sg;
         uint base = (t * uint(HV) + hv) * uint(DV) + lane * 4;
         uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;
@@ -1298,23 +1310,35 @@ _QWEN4_VERIFY_PARTS_READS = (
 )
 
 
-def _qwen4_proj_kernel(name, parts, input_names, output_names, source):
-    if parts:
-        name += "_parts"
-        for old, new in _QWEN4_VERIFY_PARTS_READS:
-            source = source.replace(old, new)
-    return mx.fast.metal_kernel(
-        name=name,
+def _qwen4_proj_kernel(
+    name, parts, input_names, output_names, source, live_source=None
+):
+    def reads(text):
+        if parts:
+            for old, new in _QWEN4_VERIFY_PARTS_READS:
+                text = text.replace(old, new)
+        return text
+
+    options = dict(
+        name=name + ("_parts" if parts else ""),
         input_names=(["qkv", "zin", "ba"] if parts else ["proj"]) + input_names,
         output_names=output_names,
         header=_QWEN4_DECODE_HEADER,
-        source=source,
+        source=reads(source),
+    )
+    if live_source is None:
+        return mx.fast.metal_kernel(**options)
+    return live_rows.kernel(
+        live_source=reads(live_source),
+        rows=live_rows.template_rows("S"),
+        **options,
     )
 
 
 def _qwen4_verify_step_kernel(states: bool, parts: bool):
     kernel = _QWEN4_VERIFY_STEP_KERNELS.get((states, parts))
     if kernel is None:
+        written = _QWEN4_VERIFY_STATES_WRITE if states else ""
         kernel = _QWEN4_VERIFY_STEP_KERNELS[(states, parts)] = _qwen4_proj_kernel(
             "omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
             parts,
@@ -1331,8 +1355,9 @@ def _qwen4_verify_step_kernel(states: bool, parts: bool):
             ["conv_out", "window", "state_out"]
             + (["states"] if states else [])
             + ["out"],
-            _QWEN4_VERIFY_STEP_SOURCE.replace(
-                "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
+            _qwen4_verify_step_source("uint(S)").replace("__STATES__", written),
+            _qwen4_verify_step_source("live_steps", _QWEN4_LIVE_STEPS).replace(
+                "__STATES__", written
             ),
         )
     return kernel
@@ -1555,7 +1580,9 @@ def _qwen4_decode_static_check(module) -> bool:
     ):
         if not _canonical_projection(linear, rows, dtype, hidden):
             return False
-    return _canonical_projection(module.out_proj, hidden, dtype, module.value_dim)
+    return _canonical_projection(
+        lora_base(module.out_proj), hidden, dtype, module.value_dim
+    )
 
 
 def _linear_ids(linears):
@@ -1687,6 +1714,12 @@ def _quantized_launch(linear):
     return launch
 
 
+def _with_adapter(kernel, module):
+    if kernel is None or not isinstance(module, LoRALinear):
+        return kernel
+    return lambda x: module.add_delta(x, kernel(x))
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1713,19 +1746,21 @@ def _build_qwen4_decode_plan(module):
     ):
         gates = tuple(_quantized_launch(linear) for linear in projections[2:])
     out = module.out_proj
-    out_qmv = (
+    base_out = lora_base(out)
+    out_qmv = _with_adapter(
         one_row_qmv(
-            out.weight,
-            out.scales,
-            out.biases,
-            out.bits,
-            out.group_size,
-            out.mode,
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
             dtype,
             _QWEN4_OUT_QMV_RPS,
         )
-        if isinstance(out, nn.QuantizedLinear)
-        else None
+        if isinstance(base_out, nn.QuantizedLinear)
+        else None,
+        out,
     )
     return (
         projections,
@@ -1813,9 +1848,9 @@ def _qwen4_verify_out_geometry(rows):
 # tile's register envelope at every bit width the kernel serves (at most 16
 # values per lane). Other block sizes keep the pairs above.
 _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3), 7: (8, 1), 8: (4, 2)}
-_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4)}
+_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4), 12: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
-_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2)}
+_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2), 12: (2, 4)}
 
 
 def _qwen4_verify_in_tile(rows):
@@ -1880,6 +1915,7 @@ def _build_qwen4_verify_plan(module):
     ):
         return None
     out = module.out_proj
+    base_out = lora_base(out)
     fused = _one_row_fused_projections(projections, dtype)
     if isinstance(module.in_proj_qkv, TrellisLinear):
         in_rows = in_batch = functools.partial(
@@ -1888,22 +1924,24 @@ def _build_qwen4_verify_plan(module):
         out_rows = out_batch = out
     elif fused is None:
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
-        if dense_fused is None or type(out) is not nn.Linear:
+        if dense_fused is None or type(base_out) is not nn.Linear:
             return None
         dense_w_t = dense_fused[0].swapaxes(-1, -2)
         in_rows = _dense_verify_proj(dense_fused[0])
-        out_rows = _dense_verify_proj(out.weight)
+        out_rows = _with_adapter(_dense_verify_proj(base_out.weight), out)
 
         def in_batch(x, w_t=dense_w_t):
             return mx.matmul(x, w_t)
 
         out_batch = out
     else:
-        if not isinstance(out, nn.QuantizedLinear):
+        if not isinstance(base_out, nn.QuantizedLinear):
             return None
         weights, scales, biases, _, group_size, bits, mode = fused
         in_tile = _qwen4_verify_in_tile_8bit if bits == 8 else _qwen4_verify_in_tile
-        out_tile = _qwen4_verify_out_tile_8bit if out.bits == 8 else _qwen4_verify_out_tile
+        out_tile = (
+            _qwen4_verify_out_tile_8bit if base_out.bits == 8 else _qwen4_verify_out_tile
+        )
         in_rows = rows_qmv(
             weights,
             scales,
@@ -1916,18 +1954,19 @@ def _build_qwen4_verify_plan(module):
             unrolled=True,
         )
         out_rows = rows_qmv(
-            out.weight,
-            out.scales,
-            out.biases,
-            out.bits,
-            out.group_size,
-            out.mode,
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
             dtype,
             out_tile,
             unrolled=True,
         )
         if in_rows is None or out_rows is None:
             return None
+        out_rows = _with_adapter(out_rows, out)
 
         stacked = types.SimpleNamespace(
             weight=weights,
@@ -2055,7 +2094,7 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
             cache, 1, start, state, steps,
             functools.partial(
                 _qwen4_state_after, proj, conv_start, conv_w, q_scale, A_log, dt_bias,
-                start, state, norm_w, eps, hk, hv, dk, dv,
+                start, state, norm_w, eps, hk, hv, dk, dv, live_rows.active(steps),
             ),
         )
     else:
@@ -2069,13 +2108,16 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
 
 def _qwen4_state_after(
     proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, state_final, norm_w, eps,
-    hk, hv, dk, dv, keep,
+    hk, hv, dk, dv, live, keep,
 ):
     """The recurrent state after the first ``keep`` rows of a verify block (one
     shared int or per-row lengths): rerunning the fused step on those prefix rows
     gives the state after row ``keep - 1`` bit for bit (row t's arithmetic does
     not depend on the block length)."""
     if isinstance(keep, int):
+        # Invariant: a live window's final state is the state after its live rows.
+        if live and keep == live_rows.settled():
+            return state_final
         rows = (
             tuple(part[:, :keep] for part in proj)
             if isinstance(proj, tuple)

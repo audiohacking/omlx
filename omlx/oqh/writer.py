@@ -21,6 +21,7 @@ from .. import oq
 from . import quantize, targets
 
 _MIN_TILES = 16384
+_HELPER_MIN_TILES = 65536
 _RANGE_FLOAT32_BYTES = 8 << 30
 _PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
 
@@ -81,6 +82,7 @@ class OqhWriter:
         self.entries: dict[str, dict] = {}
         self.done: set[str] = set()
         self.engine = quantize.Engine(search)
+        self._min_tiles = _MIN_TILES if search is None else _HELPER_MIN_TILES
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
@@ -217,16 +219,17 @@ class OqhWriter:
         self.done.update(n for n, _ in items)
         jobs = []
         if "gate" in by:
-            (gate, gm), (_, um) = by["gate"], by["up"]
+            gate = by["gate"][0]
+            parts = [by[p][1] for p in ("gate", "up") if p in by]
             base = targets.expert_projection(gate)[0]
 
-            def weights(a, b, gm=gm, um=um):
-                return mx.concatenate(
-                    [oq._float_experts(gm, a, b), oq._float_experts(um, a, b)], 1
-                )
+            def weights(a, b, parts=parts):
+                return mx.concatenate([oq._float_experts(m, a, b) for m in parts], 1)
 
             n, k = self.shapes[gate][-2:]
-            jobs.append((f"{base}.gate_up_proj", gate, weights, True, 2 * n, k))
+            jobs.append(
+                (f"{base}.gate_up_proj", gate, weights, True, len(parts) * n, k)
+            )
         if "gate_up" in by:
             gate_up, gum = by["gate_up"]
             base = targets.expert_projection(gate_up)[0]
@@ -265,7 +268,7 @@ class OqhWriter:
                     shared_isign=shared_isign,
                     span=(a, n_exp),
                 )
-                self._step_while(_MIN_TILES)
+                self._step_while(self._min_tiles)
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
@@ -293,7 +296,7 @@ class OqhWriter:
             mx.clear_cache()
         stats["oqh_tensors"] = len(self.done)
         oq._refine_captured(collector, rest, self, stats)
-        self._step_while(_MIN_TILES)
+        self._step_while(self._min_tiles)
         mx.clear_cache()
 
     def spec(self, base: str):
