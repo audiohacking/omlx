@@ -37,7 +37,11 @@ def _kv(item: Any) -> tuple[Any, Any]:
 
 
 def _shares_top_k(lm: Any) -> bool:
-    return "S" in lm.args.index_topk_pattern
+    """Whether an attention layer reads the top-k of an indexer before it."""
+    return any(
+        not spec.is_linear_attention and not spec.has_indexer
+        for spec in lm.args.layer_specs()
+    )
 
 
 def _run_layers(
