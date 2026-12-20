@@ -280,6 +280,18 @@ class _AdmissionEstimate:
     estimated: int
 
 
+_LIVE_PREFIXES_MAX = 4
+
+
+@dataclass
+class _LivePrefix:
+    """Attention caches a finished request leaves for the next turn."""
+
+    tokens: array
+    keys: "_CacheKeys"
+    layers: dict[int, Any]
+
+
 @dataclass
 class _VLMMTPDecodeState:
     """Per-request state for vlm_mtp decode that bypasses BatchGenerator.
@@ -2895,6 +2907,7 @@ class Scheduler:
         self._cache_probe_seqs: deque[tuple[str, array | list[int], _CacheKeys]] = (
             deque(maxlen=4)
         )
+        self._live_prefixes: OrderedDict[str, _LivePrefix] = OrderedDict()
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -6834,6 +6847,60 @@ class Scheduler:
             self._reclaim_prefill_headroom()
         return released
 
+    def _keep_live_prefix(self, request: Request, raw_cache: list[Any]) -> None:
+        """Keep a finished request's attention caches for its next turn.
+
+        The next restore of the same prefix trims them instead of rebuilding
+        the layers from stored blocks. Kept only while the hot cache is on.
+        """
+        if (
+            CacheTypeRegistry is None
+            or self.config.hot_cache_max_size <= 0
+            or self._bypass_hot_cache_under_pressure()
+        ):
+            return
+        layers = {
+            index: cache
+            for index, cache in enumerate(raw_cache)
+            if CacheTypeRegistry.get_handler_by_class_name(
+                type(cache).__name__
+            ).supports_block_slicing
+            and cache.is_trimmable()
+        }
+        if not layers:
+            return
+        folded = _request_count(request, "requeued_output_tokens")
+        tokens = array("i", request.prompt_token_ids)
+        tokens.extend(request.output_token_ids[folded:])
+        self._live_prefixes[request.request_id] = _LivePrefix(
+            tokens, _cache_keys(request), layers
+        )
+        while len(self._live_prefixes) > _LIVE_PREFIXES_MAX:
+            self._live_prefixes.popitem(last=False)
+
+    def _take_live_prefix(
+        self, request: Request, num_tokens: int
+    ) -> dict[int, Any] | None:
+        """Hand over kept caches that hold ``request``'s first ``num_tokens``."""
+        prefix = array("i", request.prompt_token_ids[:num_tokens])
+        keys = _cache_keys(request)
+        for request_id, live in reversed(list(self._live_prefixes.items())):
+            if (
+                live.keys == keys
+                and live.tokens[:num_tokens] == prefix
+                and all(c.offset >= num_tokens for c in live.layers.values())
+            ):
+                del self._live_prefixes[request_id]
+                return live.layers
+        return None
+
+    def _release_live_prefixes(self) -> bool:
+        """Drop the kept attention caches; True when there were any."""
+        if not self._live_prefixes:
+            return False
+        self._live_prefixes.clear()
+        return True
+
     def _reclaim_prefill_headroom(self) -> int:
         """Reclaim Metal headroom mid-prefill and return the re-measured usage.
 
@@ -6925,6 +6992,7 @@ class Scheduler:
             if _abort > 0 and current > _abort:
                 # Release Metal transients from the completed chunk before
                 # deciding whether the physical cap is still exceeded.
+                self._release_live_prefixes()
                 current = self._reclaim_prefill_headroom()
                 if current > _abort:
                     raise RuntimeError(
@@ -11930,9 +11998,13 @@ class Scheduler:
                                 self._guard_v41_replay, request.request_id
                             ),
                         }
+                    live_layers = self._take_live_prefix(
+                        request, block_table.num_tokens
+                    )
                     reconstructed = prefix_cache.reconstruct_cache(
                         block_table,
                         promote_to_hot_cache=not bypass_hot_cache,
+                        live_layers=live_layers,
                         **restore_args,
                     )
                     if reconstructed is None and self._gdn_split_active():
@@ -12033,7 +12105,7 @@ class Scheduler:
                     logger.info(
                         "Prefix cache restore for %s: source=paged cached=%d "
                         "suffix=%d blocks=%d lookup=%.3fms reconstruct=%.3fms "
-                        "promote=%s",
+                        "promote=%s live_layers=%d",
                         request.request_id,
                         request.cached_tokens,
                         len(request.remaining_tokens),
@@ -12041,6 +12113,7 @@ class Scheduler:
                         fetch_ms,
                         reconstruct_ms,
                         not bypass_hot_cache,
+                        len(live_layers or ()),
                     )
                 else:
                     # Reconstruction failed, treat as cache miss
@@ -13709,6 +13782,9 @@ class Scheduler:
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
 
+        if est.estimated > hard_limit and self._release_live_prefixes():
+            Scheduler._clear_cache(self)
+            return self._preflight_memory_check(request)
         if est.estimated > hard_limit:
             # Try LRU eviction first (upstream's predictive-throttle
             # path): if eviction can free enough headroom this raises
@@ -15363,6 +15439,7 @@ class Scheduler:
                                 self._capture_finished_boundary_snapshot(
                                     request, raw_cache
                                 )
+                                self._keep_live_prefix(request, raw_cache)
                                 logger.debug(
                                     f"Extracted {len(extracted_cache)} layer states "
                                     f"for request {request_id}"

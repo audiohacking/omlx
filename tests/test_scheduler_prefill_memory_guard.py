@@ -1410,6 +1410,7 @@ def test_post_prefill_guard_uses_stable_physical_cap(
         _prefill_speed_priority=False,
         _current_usage_bytes=MagicMock(return_value=usage),
         _reclaim_prefill_headroom=MagicMock(return_value=reclaimed),
+        _release_live_prefixes=MagicMock(return_value=False),
     )
 
     def check():

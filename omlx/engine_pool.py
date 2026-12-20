@@ -3505,6 +3505,8 @@ class EnginePool:
         slots_exhausted = False
         slots_freed = 0
         ane_release_attempted = False
+        live_prefixes_attempted = False
+        live_prefixes_released = False
         hot_cache_attempted = False
         hot_cache_released = False
         reason = str(getattr(eviction_request, "reason", "") or "")
@@ -3527,6 +3529,8 @@ class EnginePool:
                     action = "evict_model"
                 elif hot_cache_released:
                     action = "release_hot_cache"
+                elif live_prefixes_released:
+                    action = "release_live_prefixes"
                 else:
                     action = "already_fit"
                 logger.info(
@@ -3567,6 +3571,7 @@ class EnginePool:
                         or slots_freed > 0
                         or ane_release_attempted
                         or hot_cache_released
+                        or live_prefixes_released
                     )
 
                 if not recurring and not reclaim_attempted and mx.get_cache_memory():
@@ -3588,6 +3593,13 @@ class EnginePool:
                         slots_freed += released
                         continue
                     slots_exhausted = True
+
+                if not live_prefixes_attempted:
+                    # Kept attention caches only speed up the next restore.
+                    live_prefixes_attempted = True
+                    if await self._release_live_prefixes_for_prefill():
+                        live_prefixes_released = True
+                        continue
 
                 if not hot_cache_attempted:
                     # Cached prefix blocks give way before any model does.
@@ -3684,6 +3696,36 @@ class EnginePool:
         if budget is None:
             return 0
         return max(0, int(getattr(budget, "total_bytes", 0) or 0))
+
+    async def _release_live_prefixes_for_prefill(self) -> bool:
+        """Drop the attention caches schedulers keep for next turns.
+
+        Each engine releases on its own MLX thread and then returns the freed
+        buffers. Returns True when any engine held kept caches.
+        """
+        loop = asyncio.get_running_loop()
+        released = False
+        for entry in list(self._entries.values()):
+            core = (
+                self._resolve_engine_core_from_engine(entry.engine)
+                if entry.engine is not None
+                else None
+            )
+            scheduler = getattr(core, "scheduler", None)
+            executor = getattr(core, "_mlx_executor", None)
+            release = getattr(scheduler, "_release_live_prefixes", None)
+            if not callable(release) or executor is None:
+                continue
+
+            def _release_on_engine_thread(scheduler=scheduler, release=release) -> bool:
+                if not release():
+                    return False
+                scheduler._reclaim_prefill_headroom()
+                return True
+
+            if await loop.run_in_executor(executor, _release_on_engine_thread):
+                released = True
+        return released
 
     async def _release_hot_cache_for_prefill(
         self, model_id: str, request_id: str, shortfall: int, reason: str

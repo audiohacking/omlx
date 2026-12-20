@@ -863,6 +863,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.reconstruct_cache.assert_called_once_with(
             block_table,
             promote_to_hot_cache=False,
+            live_layers=None,
         )
         scheduler._current_usage_bytes.assert_called_once_with()
 
@@ -902,6 +903,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.reconstruct_cache.assert_called_once_with(
             block_table,
             promote_to_hot_cache=True,
+            live_layers=None,
         )
 
     def test_add_request_hot_cache_only_ignores_pressure_bypass(
@@ -941,6 +943,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.reconstruct_cache.assert_called_once_with(
             block_table,
             promote_to_hot_cache=True,
+            live_layers=None,
         )
         scheduler._current_usage_bytes.assert_not_called()
 
@@ -3681,6 +3684,39 @@ class TestSchedulerBoundarySnapshots:
         assert event["available_boundaries"] == 1
         assert "reason=boundary_snapshot_unavailable" in caplog.text
         assert "no_new_boundary" not in caplog.text
+
+    def test_live_prefix_is_handed_over_once_for_a_matching_prefix(
+        self, mock_model, mock_tokenizer
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4, hot_cache_max_size=1 << 30)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        kv = KVCache()
+        kv.update_and_fetch(mx.zeros((1, 1, 6, 4)), mx.zeros((1, 1, 6, 4)))
+        finished = Request(
+            request_id="turn-1",
+            prompt="hello",
+            prompt_token_ids=[1, 2, 3, 4, 5],
+            sampling_params=SamplingParams(),
+        )
+        finished.output_token_ids = [6, 7]
+        scheduler._keep_live_prefix(finished, [kv])
+        diverged = Request(
+            request_id="other",
+            prompt="hello",
+            prompt_token_ids=[1, 2, 3, 9, 9, 9],
+            sampling_params=SamplingParams(),
+        )
+        next_turn = Request(
+            request_id="turn-2",
+            prompt="hello",
+            prompt_token_ids=[1, 2, 3, 4, 5, 6, 8],
+            sampling_params=SamplingParams(),
+        )
+
+        assert scheduler._take_live_prefix(diverged, 4) is None
+        assert scheduler._take_live_prefix(next_turn, 7) is None
+        assert scheduler._take_live_prefix(next_turn, 6) == {0: kv}
+        assert scheduler._take_live_prefix(next_turn, 6) is None
 
     def test_prefix_lookup_observation_explains_reprefill_boundary(
         self, mock_model, mock_tokenizer

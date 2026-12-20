@@ -3122,6 +3122,7 @@ class TestEnginePoolPrefillEviction:
         scheduler = MagicMock()
         scheduler._reclaim_prefill_headroom = MagicMock(side_effect=reclaim_fn)
         scheduler.release_moe_offload_slots = MagicMock(return_value=0)
+        scheduler._release_live_prefixes = MagicMock(return_value=False)
         return scheduler
 
     @pytest.mark.asyncio

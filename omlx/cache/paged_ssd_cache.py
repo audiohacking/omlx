@@ -1042,6 +1042,14 @@ def _restore_tensor_from_bytes(
     return arr.reshape(shape)
 
 
+def _tensor_layer(name: str) -> int | None:
+    """Layer index of a ``layer_{i}_...`` block tensor name."""
+    if not name.startswith("layer_"):
+        return None
+    index, _, _ = name[6:].partition("_")
+    return int(index) if index.isdigit() else None
+
+
 def _fsync_parent_dir(path: str | Path) -> None:
     """Fsync the containing directory after a rename/replace into it.
 
@@ -4103,6 +4111,7 @@ class PagedSSDCacheManager(CacheManager):
         file_metadata: dict[str, str],
         num_layers: int,
         layer_cache_types: list[str] | None = None,
+        skip_layers: frozenset[int] = frozenset(),
     ) -> list[Any] | None:
         """Reconstruct cache_data list from flattened arrays and metadata.
 
@@ -4125,6 +4134,8 @@ class PagedSSDCacheManager(CacheManager):
             file_metadata: Safetensors metadata dict (string values).
             num_layers: Number of model layers.
             layer_cache_types: Per-layer cache type names.
+            skip_layers: Layers the caller supplies itself; they come back
+                as None.
 
         Returns:
             Reconstructed cache_data list, or None on error.
@@ -4156,6 +4167,9 @@ class PagedSSDCacheManager(CacheManager):
             return _load_nstate_flat(arrays, file_metadata, prefix, fallback_class)
 
         for i in range(num_layers):
+            if i in skip_layers:
+                cache_data.append(None)
+                continue
             cache_type = (
                 layer_cache_types[i]
                 if layer_cache_types and i < len(layer_cache_types)
@@ -4312,17 +4326,21 @@ class PagedSSDCacheManager(CacheManager):
     @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        skip_layers: frozenset[int] = frozenset(),
     ) -> dict[str, mx.array]:
         """Convert raw bytes dict back to mx.array dict for _reconstruct_cache_data.
 
         Args:
             tensors_raw: Dict of {name: (raw_bytes, dtype_str, shape)}.
+            skip_layers: Layers whose ``layer_{i}_*`` tensors stay unconverted.
 
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
         arrays = {}
         for name, (raw, dtype_str, shape) in tensors_raw.items():
+            if skip_layers and _tensor_layer(name) in skip_layers:
+                continue
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
         return arrays
 
@@ -4490,6 +4508,7 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        skip_layers: frozenset[int] = frozenset(),
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4501,6 +4520,8 @@ class PagedSSDCacheManager(CacheManager):
             block_hash: Content hash for the block.
             promote_to_hot_cache: When False, do not retain SSD-loaded data in
                 the hot cache after reconstructing it for the active request.
+            skip_layers: Layers the caller supplies itself; their tensors are
+                not converted and their cache_data entries are None.
 
         Returns:
             Tuple of (cache_data, metadata_dict) where:
@@ -4524,13 +4545,14 @@ class PagedSSDCacheManager(CacheManager):
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"], skip_layers
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
                 entry["file_metadata"],
                 entry["num_layers"],
                 entry["layer_cache_types"],
+                skip_layers,
             )
             if cache_data is None:
                 return None, None
@@ -4561,13 +4583,14 @@ class PagedSSDCacheManager(CacheManager):
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"], skip_layers
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
                 entry["file_metadata"],
                 entry["num_layers"],
                 entry["layer_cache_types"],
+                skip_layers,
             )
             if cache_data is None:
                 return None, None
@@ -4641,6 +4664,7 @@ class PagedSSDCacheManager(CacheManager):
                 file_metadata,
                 block_metadata.num_layers,
                 layer_cache_types,
+                skip_layers,
             )
             if cache_data is None:
                 return None, None

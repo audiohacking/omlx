@@ -1850,6 +1850,60 @@ class TestArraysCacheLastBlockOnly:
         assert result is not None
         assert len(result) == 1
 
+    def test_reconstruct_takes_live_layers_trimmed_to_the_restored_prefix(self, mx):
+        """Live layers replace their stored blocks; the others still restore."""
+        from mlx_lm.models.cache import KVCache
+
+        from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+        mock_ssd = MagicMock(spec=PagedSSDCacheManager)
+        paged_cache = PagedCacheManager(
+            block_size=4,
+            max_blocks=100,
+            model_name="test-model",
+            initial_blocks=100,
+        )
+        cache = BlockAwarePrefixCache(
+            model=MockModel(num_layers=2),
+            paged_cache_manager=paged_cache,
+            paged_ssd_cache_manager=mock_ssd,
+        )
+        block_ids = []
+        for block_hash in (b"hash1", b"hash2"):
+            block = paged_cache.allocate_block()
+            block.block_hash = block_hash
+            block.token_count = 4
+            block_ids.append(block.block_id)
+        block_table = BlockTable(
+            request_id="req-live", block_ids=block_ids, num_tokens=8
+        )
+
+        keys = mx.arange(40, dtype=mx.float32).reshape(1, 1, 10, 4)
+        live = KVCache()
+        live.update_and_fetch(keys, keys + 1)
+        ssm_state = mx.full((1, 32, 128, 128), 2.0)
+        metadata = {
+            "model_name": "test-model",
+            "num_layers": 2,
+            "layer_cache_types": ["KVCache", "ArraysCache"],
+            "layer_meta_states": [(), ()],
+        }
+        mock_ssd.load_block_with_metadata.side_effect = [
+            ([None, (mx.zeros((1,)), mx.zeros((1,)))], metadata),
+            ([None, (mx.ones((1, 3, 64)), ssm_state)], metadata),
+        ]
+
+        result = cache.reconstruct_cache(block_table, live_layers={0: live})
+
+        assert result[0] is live
+        assert live.offset == 8
+        assert mx.array_equal(live.keys_and_values()[0], keys[:, :, :8]).item()
+        assert mx.array_equal(result[1].cache[1], ssm_state).item()
+        assert [
+            c.kwargs["skip_layers"]
+            for c in mock_ssd.load_block_with_metadata.call_args_list
+        ] == [frozenset({0}), frozenset({0})]
+
     def test_store_cache_skips_partial_blocks(self, mx):
         """store_cache should only create full blocks, skipping partial trailing tokens.
 

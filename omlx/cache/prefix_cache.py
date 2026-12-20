@@ -3391,6 +3391,7 @@ class BlockAwarePrefixCache(CacheManager):
         *,
         prompt_tokens: list[int] | None = None,
         replay_guard: Callable[[int, int], None] | None = None,
+        live_layers: dict[int, Any] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -3412,6 +3413,9 @@ class BlockAwarePrefixCache(CacheManager):
                 Will be modified in-place if partial reconstruction.
             promote_to_hot_cache: When False, SSD-loaded blocks are not retained
                 in hot cache after active KV reconstruction.
+            live_layers: Trimmable caches of a finished request whose tokens
+                cover this prefix, by layer index. They are trimmed to the
+                restored length and used instead of the stored blocks.
 
         Returns:
             List of reconstructed cache objects (one per layer),
@@ -3431,6 +3435,7 @@ class BlockAwarePrefixCache(CacheManager):
             return None
 
         try:
+            live_skip = frozenset(live_layers or ())
             # Collect cache data from valid blocks (stop at first invalid)
             all_block_data = []
             valid_block_count = 0
@@ -3494,6 +3499,7 @@ class BlockAwarePrefixCache(CacheManager):
                     self.paged_ssd_cache.load_block_with_metadata(
                         block.block_hash,
                         promote_to_hot_cache=promote_to_hot_cache,
+                        skip_layers=live_skip,
                     )
                 )
                 if block_data is None:
@@ -3649,7 +3655,9 @@ class BlockAwarePrefixCache(CacheManager):
                     break
 
                 # Validate loaded data (pass cache types for hybrid models)
-                if not self._validate_block_cache_data(block_data, layer_cache_types):
+                if not self._validate_block_cache_data(
+                    block_data, layer_cache_types, live_skip
+                ):
                     logger.debug(
                         f"Block {block_id} has invalid layer data from tiered cache, "
                         f"using {valid_block_count} valid blocks"
@@ -4002,6 +4010,11 @@ class BlockAwarePrefixCache(CacheManager):
                             reconstructed_caches[-1],
                             flush_bytes,
                         )
+                if layer_idx in live_skip:
+                    live = live_layers[layer_idx]
+                    live.trim(live.offset - block_table.num_tokens)
+                    reconstructed_caches.append(live)
+                    continue
                 # Determine cache type for this layer
                 cache_type_name = "KVCache"
                 if layer_cache_types and layer_idx < len(layer_cache_types):
@@ -5381,6 +5394,7 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         cache_data: list[tuple[Any, Any]],
         layer_cache_types: list[str] | None = None,
+        skip_layers: frozenset[int] = frozenset(),
     ) -> bool:
         """
         Validate that block's cache_data has valid data for all layers.
@@ -5427,6 +5441,8 @@ class BlockAwarePrefixCache(CacheManager):
         expected_seq_len = None
 
         for layer_idx, layer_data in enumerate(cache_data):
+            if layer_idx in skip_layers:
+                continue
             try:
                 # Determine cache type first to handle CacheList before tuple unpack
                 cache_type = None
