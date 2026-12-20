@@ -89,6 +89,10 @@ CONFIGS = {
         "model_type": "qwen4_exp",
         "text_config": asdict(lm.model.args),
     },
+    "mistral_large5": lambda lm: {
+        "model_type": "mistral_large5",
+        "text_config": asdict(lm.args),
+    },
     "minimax_m3_vl": lambda lm: {
         "model_type": "minimax_m3_vl",
         "text_config": asdict(lm.args),

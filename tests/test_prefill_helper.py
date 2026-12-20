@@ -40,6 +40,8 @@ from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
+from omlx.patches.mistral_large5.config import TextConfig as Mistral5Config
+from omlx.patches.mistral_large5.language import LanguageModel as Mistral5Model
 from omlx.patches.mlx_lm_mtp import prompt_priming
 from omlx.patches.mlx_vlm_minimax_m3_compat import (
     apply_mlx_vlm_minimax_m3_compat_patch,
@@ -61,6 +63,7 @@ from omlx.scheduler import Scheduler, SchedulerConfig
 DSV41 = adapter_for("deepseek_v41")
 GLM = adapter_for("glm5_next")
 QWEN4 = adapter_for("qwen4_exp")
+MISTRAL5 = adapter_for("mistral_large5")
 MINIMAX = adapter_for("minimax_m3_vl")
 INKLING2 = adapter_for("inkling2")
 QWEN35 = adapter_for("qwen3_5")
@@ -2797,8 +2800,73 @@ def test_scheduler_seeds_a_block_drafter_from_both_macs(
 _CONTRACT_DIR = Path(__file__).parent / "fixtures" / "prefill_contract"
 _CONTRACT_SIZES, _CONTRACT_PREFIX = [9, 6, 7], 1
 # family -> (adapter, tiny model, layers on the helper, checkpoint name prefix)
+# ---------------------------------------------------------------------------
+# Mistral 5: GDP and sparse attention layers, three residual streams.
+# ---------------------------------------------------------------------------
+
+
+def _mistral5():
+    """Every layer kind once; layer 4 reads the top-k of layer 2's indexer."""
+    config = Mistral5Config(
+        vocab_size=64,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        intermediate_size=64,
+        num_hidden_layers=6,
+        layer_types=[
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+        ],
+        ffn_layer_types=["dense", "moe", "none", "moe", "moe", "dense"],
+        index_topk_pattern=["D", "D", "F", "D", "S", "D"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=16,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        moe_latent_size=16,
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=32,
+    )
+    mx.random.seed(7)
+    lm = Mistral5Model(config)
+    # Norm gains and routing biases (every 1-D parameter) start at identity
+    # values; move them so the split pins their use.
+    lm.apply(lambda p: p + mx.random.uniform(-0.3, 0.3, p.shape) if p.ndim == 1 else p)
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _mistral5_state(cache):
+    flat = tree_flatten([c.state for c in cache])
+    return [np.asarray(a.astype(mx.float32)) for _, a in flat if isinstance(a, mx.array)]
+
+
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (5, 0), (3, 1)])
+def test_mistral5_split_matches_whole_model(k, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 60, (1, 23)))
+    _split_matches(MISTRAL5, _mistral5, ids, [9, 6, 7], k, prefix, _mistral5_state)
+
+
+def test_mistral5_helper_drops_the_mtp_head():
+    lm = _mistral5()
+    lm.config.mtp_config = {"n_layers": 1, "depth": 3, "is_moe": False}
+    MISTRAL5.keep_first(lm, 2)
+    assert len(lm.model.layers) == 2 and "mtp" not in lm
+
+
 _CONTRACT_CASES = {
     "qwen4_exp": (QWEN4, lambda: _qwen4(4), 3, "language_model."),
+    "mistral_large5": (MISTRAL5, _mistral5, 3, "language_model."),
     "minimax_m3_vl": (MINIMAX, _minimax_contract, 3, "language_model."),
     "qwen3_5": (QWEN35, _qwen35_contract, 5, "language_model."),
     "glm5_next": (GLM, _glm_contract, 3, "language_model."),
