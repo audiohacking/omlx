@@ -1189,7 +1189,7 @@ def _official_gathered_tokens(head_scores: mx.array, key_len: int) -> mx.array:
     return tokens
 
 
-@pytest.mark.parametrize("key_len", [2052, 4100, 8197, 32770, 65539])
+@pytest.mark.parametrize("key_len", [2052, 4100, 8197, 32770, 65539, 262163, 658162])
 @pytest.mark.parametrize("kind", ["normal", "cutoff_ties", "specials"])
 def test_gathered_decode_tokens_match_the_argpartition_path(key_len, kind):
     blocks = key_len // RATIO

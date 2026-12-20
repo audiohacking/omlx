@@ -393,6 +393,103 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
 """
 
 
+# Banks past one threadgroup's keys select in two launches: every chunk of
+# TG * PER blocks keeps its own top K in block order, then one threadgroup
+# selects from those candidates. Both use the order above, so the global top
+# K, a subset of the chunks' top K, comes out the same.
+_DECODE_SELECT_CHUNK_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint total = uint(head_scores_shape[head_scores_ndim - 1]);
+    const uint chunk = threadgroup_position_in_grid.y;
+    const uint base = chunk * (TG * PER);
+    const uint n = metal::min(total - base, TG * PER);
+    const uint KSEL = metal::min(uint(K), n);
+    const float div = divisor[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        keys[j] = e < n
+            ? qsa_order_key(qsa_decode_block_score(head_scores, total, base + e, H, div))
+            : 0u;
+    }
+"""
+
+_DECODE_SELECT_FINAL_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint n = params[0];
+    const uint KSEL = uint(K);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        keys[j] = e < n ? cand_keys[e] : 0u;
+    }
+"""
+
+# Winners in increasing position order, written by rank (see the tokens epilogue).
+_DECODE_SELECT_RANK_LOOP = r"""
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = sg_counts[j][lane];
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits >> j) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            WRITE_WINNER
+        }
+        carry += simd_sum(v);
+    }
+"""
+
+_DECODE_SELECT_CHUNK_SOURCE = (
+    _DECODE_SELECT_CHUNK_PROLOGUE
+    + _DECODE_SELECT_RADIX_CORE.replace("uint remaining = K;", "uint remaining = KSEL;")
+    + _DECODE_SELECT_RANK_LOOP.replace(
+        "WRITE_WINNER",
+        "cand_keys[chunk * uint(K) + rank] = keys[j];\n"
+        "            cand_idx[chunk * uint(K) + rank] = base + j * TG + tid;",
+    )
+)
+
+_DECODE_SELECT_FINAL_SOURCE = (
+    _DECODE_SELECT_FINAL_PROLOGUE
+    + _DECODE_SELECT_RADIX_CORE.replace("uint remaining = K;", "uint remaining = KSEL;")
+    + _DECODE_SELECT_RANK_LOOP.replace(
+        "WRITE_WINNER",
+        "for (uint r = 0; r < R; ++r) {\n"
+        "                tokens[rank * R + r] = int(cand_idx[j * TG + tid] * R + r);\n"
+        "            }",
+    )
+    + r"""
+    if (tid < params[2]) {
+        tokens[K * R + tid] = int(params[1] * R + tid);
+    }
+"""
+)
+
 _DECODE_SELECT_TAILS: dict[int, mx.array] = {}
 
 
@@ -432,9 +529,13 @@ def _decode_block_selection(
     per_thread = 1
     while per_thread * _DECODE_SELECT_THREADS < blocks:
         per_thread *= 2
-    if per_thread > _DECODE_SELECT_MAX_PER_THREAD:
-        return None
     heads = int(head_scores.shape[1] * head_scores.shape[2])
+    if per_thread > _DECODE_SELECT_MAX_PER_THREAD:
+        if not tokens:
+            return None
+        return _decode_block_selection_chunked(
+            head_scores, head_dim, blocks, tail, heads, compress_ratio, block_topk
+        )
     output = "tokens" if tokens else "mask"
     signature = (output, heads, block_topk, compress_ratio, per_thread)
     if signature in _DECODE_SELECT_FAILED:
@@ -475,6 +576,85 @@ def _decode_block_selection(
         )[0]
         if signature not in _DECODE_SELECT_VALIDATED:
             # Surface a pipeline failure while the MLX ops can still take over.
+            mx.eval(result)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return result
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
+def _decode_block_selection_chunked(
+    head_scores: mx.array,
+    head_dim: int,
+    blocks: int,
+    tail: int,
+    heads: int,
+    compress_ratio: int,
+    block_topk: int,
+) -> mx.array | None:
+    per_thread = _DECODE_SELECT_MAX_PER_THREAD
+    chunk = per_thread * _DECODE_SELECT_THREADS
+    if block_topk > chunk:
+        return None
+    chunks = -(-blocks // chunk)
+    candidates = (chunks - 1) * block_topk + min(
+        block_topk, blocks - (chunks - 1) * chunk
+    )
+    final_per_thread = _select_per_thread(chunks * block_topk)
+    if final_per_thread is None:
+        return None
+    signature = ("chunked", heads, block_topk, compress_ratio, final_per_thread)
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        chunk_kernel = _DECODE_SELECT_KERNELS.get("chunk")
+        if chunk_kernel is None:
+            chunk_kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_select_chunk",
+                input_names=["head_scores", "divisor"],
+                output_names=["cand_keys", "cand_idx"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_CHUNK_SOURCE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["chunk"] = chunk_kernel
+        final_kernel = _DECODE_SELECT_KERNELS.get("final")
+        if final_kernel is None:
+            final_kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_select_final",
+                input_names=["cand_keys", "cand_idx", "params"],
+                output_names=["tokens"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_FINAL_SOURCE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["final"] = final_kernel
+        cand_keys, cand_idx = chunk_kernel(
+            inputs=[head_scores, _select_divisor(head_dim)],
+            template=[("H", heads), ("K", block_topk), ("PER", per_thread)],
+            grid=(_DECODE_SELECT_THREADS, chunks, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[(chunks * block_topk,), (chunks * block_topk,)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+        result = final_kernel(
+            inputs=[
+                cand_keys,
+                cand_idx,
+                mx.array([candidates, blocks, tail], dtype=mx.uint32),
+            ],
+            template=[
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", final_per_thread),
+            ],
+            grid=(_DECODE_SELECT_THREADS, 1, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[(1, block_topk * compress_ratio + tail)],
+            output_dtypes=[mx.int32],
+        )[0]
+        if signature not in _DECODE_SELECT_VALIDATED:
             mx.eval(result)
             _DECODE_SELECT_VALIDATED.add(signature)
         return result
