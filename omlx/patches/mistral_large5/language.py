@@ -11,7 +11,6 @@ from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_vlm.models.base import LanguageModelOutput
 
-from ...custom_kernels.nax import is_nax_available
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
@@ -98,7 +97,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             and 2 <= streams.shape[1] <= 4
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
-            and is_nax_available()
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
@@ -339,7 +337,6 @@ class LanguageModel(nn.Module):
                 and head.scales.dtype == head.biases.dtype == mx.bfloat16
                 and "bias" not in head
                 and mx.default_device() == mx.gpu
-                and is_nax_available()
                 and not qwen35_verify_qmm.is_row_exact_armed()
             ):
                 return affine_decode_head(h, head.weight, head.scales, head.biases)

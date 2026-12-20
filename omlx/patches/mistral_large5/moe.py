@@ -11,7 +11,6 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 
-from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -105,7 +104,6 @@ class SwitchClampedReLU2MLP(nn.Module):
             and w.weight.dtype == mx.uint32
             and "bias" not in w
             and mx.default_device() == mx.gpu
-            and is_nax_available()
         )
         do_sort = not fused and (indices.size >= 64 or indices.shape[-2] > 2)
         idx = indices
