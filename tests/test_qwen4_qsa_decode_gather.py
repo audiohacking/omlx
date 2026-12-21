@@ -468,6 +468,19 @@ def _crossover_cache(config, attention, length=12, seed=23):
     return cache
 
 
+def test_singleton_pooled_keys_reuse_the_float32_bank():
+    config = _tiny_text_config()
+    attention = _language().Qwen4ExpAttention(config)
+    cache = _crossover_cache(config, attention)
+
+    bank = attention._singleton_pooled_keys(cache, attention.indexer.compress_ratio)
+
+    assert bank.dtype == mx.float32
+    twin = cache._pooled_index_keys_f32
+    assert twin is not None
+    assert mx.array_equal(bank, twin[:, : bank.shape[1]]).item()
+
+
 def _language():
     import mlx_vlm.models.qwen4_exp.language as language
 

@@ -406,6 +406,8 @@ class _QSAIndexerCache:
     def _invalidate_pooled_indexer(self):
         self._pooled_index_keys = None
         self._pooled_index_offset = 0
+        self._pooled_index_keys_f32 = None
+        self._pooled_index_f32_offset = 0
         self._pooled_index_ratio = None
         self._pooled_index_tag = None
 
@@ -416,8 +418,13 @@ class _QSAIndexerCache:
         apply_index_rope,
         *,
         cache_tag=None,
+        float32: bool = False,
     ) -> mx.array:
-        """Return the completed block bank, computing only its new suffix."""
+        """Return the completed block bank, computing only its new suffix.
+
+        ``float32`` returns the bank's exact float32 twin, kept beside it so a
+        decode step does not convert the whole bank for its FP32 scores.
+        """
 
         if self._index_keys is None or self._index_position_ids is None:
             raise ValueError("QSA pooled keys require raw indexer state")
@@ -471,9 +478,24 @@ class _QSAIndexerCache:
         if self._pooled_index_keys is None:
             return mx.zeros(
                 (self._index_keys.shape[0], 0, self._index_keys.shape[-1]),
-                dtype=self._index_keys.dtype,
+                dtype=mx.float32 if float32 else self._index_keys.dtype,
             )
-        return self._pooled_index_keys[:, : self._pooled_index_offset]
+        bank = self._pooled_index_keys[:, : self._pooled_index_offset]
+        if not float32:
+            return bank
+        twin = self._pooled_index_keys_f32
+        have = min(self._pooled_index_f32_offset, complete_blocks)
+        if twin is None or twin.shape[1] < self._pooled_index_keys.shape[1]:
+            # The same capacity as the bank, so a decode step writes one block.
+            grown = mx.zeros(self._pooled_index_keys.shape, dtype=mx.float32)
+            if have:
+                grown[:, :have] = twin[:, :have]
+            twin = grown
+        if have < complete_blocks:
+            twin[:, have:complete_blocks] = bank[:, have:].astype(mx.float32)
+        self._pooled_index_keys_f32 = twin
+        self._pooled_index_f32_offset = complete_blocks
+        return twin[:, :complete_blocks]
 
     def _trim_indexer(self, length: int):
         self._index_offset = min(self._index_offset, max(0, int(length)))
@@ -482,6 +504,9 @@ class _QSAIndexerCache:
             self._pooled_index_offset = min(
                 self._pooled_index_offset,
                 self._index_offset // self._pooled_index_ratio,
+            )
+            self._pooled_index_f32_offset = min(
+                self._pooled_index_f32_offset, self._pooled_index_offset
             )
         else:
             self._invalidate_pooled_indexer()
@@ -493,6 +518,7 @@ class _QSAIndexerCache:
             self._index_keys,
             self._index_position_ids,
             self._pooled_index_keys,
+            self._pooled_index_keys_f32,
         ):
             if array is not None:
                 size += array.nbytes
@@ -2555,7 +2581,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 cache_tag=indexer,
             )
         return cache.pooled_indexer_keys(
-            ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer
+            ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+            float32=True,
         )
 
     def _gathered_text_decode_eligible(
