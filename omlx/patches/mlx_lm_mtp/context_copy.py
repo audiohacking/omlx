@@ -15,32 +15,37 @@ zero-accept rounds. Differences, measured on Qwen3.8-Flash-Next: copies
 need a 12-token match (TensorFold uses 8; 8-11 token matches in chat and
 long-context replies accepted fewer tokens than the MTP chain they replace);
 only the 32 most recent occurrences are compared, which bounds the host time
-a cycle spends on repetitive text; and a copy proposes 7 tokens, or, on a
-target that verifies 16-row windows, 15 when the tail repeats the source
-verbatim for the configured match length and the previous copy was accepted whole
-(text being copied out, like an edited file, rather than a repeated pattern
-whose details change every few lines).
+a cycle spends on repetitive text; and a copy proposes 7 tokens (a block
+drafter's copy as many as its block), or, on a target that verifies 16-row
+windows, 15 when the tail repeats the source verbatim for the configured match
+length and the previous copy was accepted whole (text being copied out, like an
+edited file, rather than a repeated pattern whose details change every few
+lines). A target that verifies longer windows copies 63, 255, then 511 tokens
+on such a run.
 """
 
 from __future__ import annotations
 
+from typing import Dict, List, Sequence
+
 import re
-from typing import Any, Dict, List, Sequence
 
 import numpy as np
 
 # One verify window carries the pending token plus the drafts. Qwen4-Exp's
 # row-exact verify kernels (MoE routed window, router, row-exact qmv, fused
-# attention, GDN verify, hyper-connections) and Inkling 2's compiled verify
-# cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
+# attention, GDN verify, hyper-connections), Inkling 2's compiled verify and
+# Muse cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
 # costs about 55% of a 16-row one (M5 Ultra), so the wide window is kept for
 # verbatim runs, where it is accepted whole. Other targets keep 8-row windows
 # (GLM-5.3's sparse caches cannot undo a longer verify block), so their copies
 # stay at 7 tokens.
 MAX_COPY = 15
+_WIDE_COPIES = ((15, MAX_COPY), (30, 63), (64, 255), (64, 511))
 _NARROW_COPY = 7
 _MAX_MATCH = 64
 _ENTER_MATCH = 12
+_DRAFTER_ENTER_MATCH = 8
 _MIN_COPY = 2
 _CANDIDATES = 32
 _MISSES_BEFORE_QUIET = 4
@@ -52,15 +57,6 @@ _KEY_BITS = 20
 
 def _key(a: int, b: int, c: int) -> int:
     return (a << (2 * _KEY_BITS)) | (b << _KEY_BITS) | c
-
-
-def _index(ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
-    if len(ids) < 3:
-        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-    t = np.asarray(ids, dtype=np.int64)
-    keys = (t[:-2] << (2 * _KEY_BITS)) | (t[1:-1] << _KEY_BITS) | t[2:]
-    order = np.argsort(keys, kind="stable")
-    return keys[order], order + 2
 
 
 # Agent tools return file text JSON-escaped and with line numbers ("12|code",
@@ -96,6 +92,15 @@ def tool_text(text: str) -> str | None:
     return plain if escapes + numbers >= _MIN_TOOL_TEXT_EDITS else None
 
 
+def _index(ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+    if len(ids) < 3:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    t = np.asarray(ids, dtype=np.int64)
+    keys = (t[:-2] << (2 * _KEY_BITS)) | (t[1:-1] << _KEY_BITS) | t[2:]
+    order = np.argsort(keys, kind="stable")
+    return keys[order], order + 2
+
+
 class ContextCopy:
     """Suffix lookup over one request's committed tokens.
 
@@ -109,30 +114,48 @@ class ContextCopy:
         wide_window: bool = False,
         *,
         wide_after_one_window: bool = False,
+        block: int | None = None,
         tokenizer: Any = None,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1).
 
+        ``block``: tokens of the drafter's block, which a narrow copy fills.
+
         ``tokenizer`` (``decode``/``encode``) adds the prompt's tool text, with
         JSON escapes and line numbers removed, as a second copy source.
         """
+        self._tokenizer = tokenizer
+        self._text_source: tuple[int, int, int] | None = None
+        self._text_ids: List[int] = []
+        self._text_keys, self._text_ends = _index(())
         self._wide_window = wide_window
-        self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._narrow_copy = block or _NARROW_COPY
+        self._enter_match, self._wide_match = _ENTER_MATCH, _MAX_MATCH
+        if wide_after_one_window:
+            self._enter_match = _DRAFTER_ENTER_MATCH
+            self._wide_match = _DRAFTER_ENTER_MATCH + _NARROW_COPY
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
         self._recent: Dict[int, List[int]] = {}
         self._misses = 0
         self._quiet = 0
-        self._wide = False
-        self._tokenizer = tokenizer
-        self._text_source: tuple[int, int, int] | None = None
-        self._text_ids: list[int] = []
-        self._text_keys, self._text_ends = _index(())
+        self._whole_copies = 0
 
     @property
     def wide_window(self) -> bool:
         return self._wide_window
+
+    def _rebuild(self, history: Sequence[int]) -> None:
+        self._ids = list(history)
+        self._recent = {}
+        if len(history) < 3:
+            self._sorted_keys = np.zeros(0, dtype=np.int64)
+            self._sorted_ends = np.zeros(0, dtype=np.int64)
+            return
+        self._sorted_keys, self._sorted_ends = _index(history)
+        if self._tokenizer is not None and len(history) >= 3:
+            self._index_tool_text(history)
 
     def _index_tool_text(self, history: Sequence[int]) -> None:
         # A rebuild after a fallback keeps the prompt; index its text once.
@@ -148,13 +171,6 @@ class ContextCopy:
         self._text_ids = list(self._tokenizer.encode(text)) if text else []
         self._text_keys, self._text_ends = _index(self._text_ids)
 
-    def _rebuild(self, history: Sequence[int]) -> None:
-        self._ids = list(history)
-        self._recent = {}
-        self._sorted_keys, self._sorted_ends = _index(history)
-        if self._tokenizer is not None and len(history) >= 3:
-            self._index_tool_text(history)
-
     def extend(self, history: Sequence[int], committed: Sequence[int]) -> bool:
         """Index ``history + committed``; True when the index was rebuilt.
 
@@ -165,12 +181,13 @@ class ContextCopy:
         ``history`` (about 3 ms per 44K prompt tokens on M5 Ultra).
         """
         ids = self._ids
-        rebuilt = len(ids) != len(history) or (ids and ids[-1] != history[-1])
+        known = len(ids)
+        rebuilt = not 0 < known <= len(history) or ids[-1] != history[known - 1]
         if rebuilt:
             self._rebuild(history)
             ids = self._ids
         recent = self._recent
-        for token in committed:
+        for token in [*history[len(ids) :], *committed]:
             ids.append(token)
             end = len(ids) - 1
             if end >= 2:
@@ -193,7 +210,7 @@ class ContextCopy:
             return []
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= _ENTER_MATCH:
+        if limit < _MIN_COPY or n <= self._enter_match:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
@@ -228,20 +245,27 @@ class ContextCopy:
                     length += 1
                 if length > best_len:
                     best_end, best_len, source = end, length, text_ids
-        if best_len < _ENTER_MATCH:
+        if best_len < self._enter_match:
             return []
-        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
+        verbatim = (
+            self._wide_window and self._whole_copies and best_len >= self._wide_match
+        )
         if verbatim:
-            take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
+            widest = max(
+                width
+                for matched, width in _WIDE_COPIES[: self._whole_copies]
+                if best_len >= matched
+            )
+            take = min(limit if wide_limit is None else wide_limit, widest)
         else:
-            take = min(limit, _NARROW_COPY)
+            take = min(limit, self._narrow_copy)
         copied = source[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""
-        self._wide = accepted == drafted
+        self._whole_copies = self._whole_copies + 1 if accepted == drafted else 0
         if accepted:
             self._misses = 0
             return
