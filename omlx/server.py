@@ -2092,6 +2092,13 @@ def get_sampling_params(
     else:
         repetition_penalty = getattr(global_sampling, "repetition_penalty", 1.0)
 
+    # Repetition look-back window: model settings, else mlx-lm's 20-token one
+    settings_repetition_context_size = (
+        model_settings.repetition_context_size
+        if model_settings is not None
+        else None
+    )
+
     # Min P: request > model settings > default (0.0)
     if req_min_p is not None:
         min_p = req_min_p
@@ -2148,6 +2155,7 @@ def get_sampling_params(
         max_tokens,
         xtc_probability,
         xtc_threshold,
+        settings_repetition_context_size,
     )
 
 
@@ -5001,6 +5009,7 @@ async def create_completion(
                 max_tokens,
                 xtc_probability,
                 xtc_threshold,
+                settings_repetition_context_size,
             ) = get_sampling_params(
                 request.temperature,
                 request.top_p,
@@ -5027,6 +5036,8 @@ async def create_completion(
             repetition_context_size = getattr(
                 request, "repetition_context_size", None
             )
+            if repetition_context_size is None:
+                repetition_context_size = settings_repetition_context_size
             if repetition_context_size is not None:
                 gen_kwargs["repetition_context_size"] = repetition_context_size
             gen_kwargs.update(_no_repeat_ngram_kwargs(request))
@@ -5523,6 +5534,7 @@ async def create_chat_completion(
             max_tokens,
             xtc_probability,
             xtc_threshold,
+            settings_repetition_context_size,
         ) = get_sampling_params(
             request.temperature,
             request.top_p,
@@ -6530,6 +6542,7 @@ async def stream_completion(
         max_tokens,
         xtc_probability,
         xtc_threshold,
+        settings_repetition_context_size,
     ) = get_sampling_params(
         request.temperature,
         request.top_p,
@@ -6558,6 +6571,8 @@ async def stream_completion(
     repetition_context_size = getattr(
         request, "repetition_context_size", None
     )
+    if repetition_context_size is None:
+        repetition_context_size = settings_repetition_context_size
     if repetition_context_size is not None:
         gen_kwargs["repetition_context_size"] = repetition_context_size
     gen_kwargs.update(_no_repeat_ngram_kwargs(request))
@@ -8503,6 +8518,7 @@ async def create_anthropic_message(
             max_tokens,
             xtc_probability,
             xtc_threshold,
+            settings_repetition_context_size,
         ) = get_sampling_params(
             request.temperature,
             request.top_p,
@@ -9341,6 +9357,7 @@ async def create_response(
             max_tokens,
             xtc_probability,
             xtc_threshold,
+            settings_repetition_context_size,
         ) = get_sampling_params(
             request.temperature,
             request.top_p,

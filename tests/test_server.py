@@ -462,11 +462,28 @@ class TestGetSamplingParams:
             self._state = state
             yield
 
-    def test_returns_10_tuple(self):
-        """Test that get_sampling_params returns a 10-tuple."""
+    def test_returns_11_tuple(self):
+        """Test that get_sampling_params returns an 11-tuple."""
         result = get_sampling_params(None, None)
         assert isinstance(result, tuple)
-        assert len(result) == 10
+        assert len(result) == 11
+
+    def test_repetition_window_comes_from_model_settings(self):
+        """A model setting widens the repetition look-back past mlx-lm's 20."""
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            manager.set_settings(
+                "test-model", ModelSettings(repetition_context_size=0)
+            )
+            self._state.settings_manager = manager
+
+            *_, window = get_sampling_params(None, None, "test-model")
+            assert window == 0
+            *_, plain = get_sampling_params(None, None, "other-model")
+            assert plain is None
 
     def test_models_status_reports_ocr_default_and_profile_override(self, tmp_path):
         pool = srv.EnginePool()
@@ -511,7 +528,7 @@ class TestGetSamplingParams:
             frequency_penalty,
             max_tokens,
             xtc_prob,
-            xtc_thresh,
+            xtc_thresh,            _,
         ) = get_sampling_params(None, None)
         assert temp == 1.0
         assert top_p == 0.95
@@ -534,7 +551,7 @@ class TestGetSamplingParams:
             frequency_penalty,
             max_tokens,
             xtc_prob,
-            xtc_thresh,
+            xtc_thresh,            _,
         ) = get_sampling_params(
             0.5,
             0.8,
@@ -556,13 +573,13 @@ class TestGetSamplingParams:
 
     def test_xtc_defaults_when_none(self):
         """Test XTC params default when not specified."""
-        *_, xtc_prob, xtc_thresh = get_sampling_params(None, None)
+        *_, xtc_prob, xtc_thresh, _ = get_sampling_params(None, None)
         assert xtc_prob == 0.0
         assert xtc_thresh == 0.1
 
     def test_xtc_request_passthrough(self):
         """Test XTC params pass through from request values."""
-        *_, xtc_prob, xtc_thresh = get_sampling_params(
+        *_, xtc_prob, xtc_thresh, _ = get_sampling_params(
             None,
             None,
             req_xtc_probability=0.5,
@@ -573,7 +590,7 @@ class TestGetSamplingParams:
 
     def test_xtc_partial_override(self):
         """Test setting only xtc_probability uses safe default threshold."""
-        *_, xtc_prob, xtc_thresh = get_sampling_params(
+        *_, xtc_prob, xtc_thresh, _ = get_sampling_params(
             None,
             None,
             req_xtc_probability=0.3,
@@ -609,7 +626,7 @@ class TestGetSamplingParams:
                 frequency_penalty,
                 max_tokens,
                 xtc_prob,
-                xtc_thresh,
+                xtc_thresh,                _,
             ) = get_sampling_params(None, None, "test-model")
             assert temp == 0.3
             assert top_p == 0.95  # falls back to global
@@ -647,7 +664,7 @@ class TestGetSamplingParams:
                 frequency_penalty,
                 max_tokens,
                 xtc_prob,
-                xtc_thresh,
+                xtc_thresh,                _,
             ) = get_sampling_params(
                 0.7,
                 None,
@@ -674,7 +691,7 @@ class TestGetSamplingParams:
             manager.set_settings("test-model", settings)
             self._state.settings_manager = manager
 
-            _, _, _, rep_penalty, _, _, _, _, _, _ = get_sampling_params(
+            _, _, _, rep_penalty, _, _, _, _, _, _, _ = get_sampling_params(
                 None, None, "test-model"
             )
             assert rep_penalty == 1.5
@@ -683,7 +700,7 @@ class TestGetSamplingParams:
         """Test global repetition_penalty is used when no model override."""
         self._state.sampling = SamplingDefaults(repetition_penalty=1.3)
 
-        _, _, _, rep_penalty, _, _, _, _, _, _ = get_sampling_params(None, None)
+        _, _, _, rep_penalty, _, _, _, _, _, _, _ = get_sampling_params(None, None)
         assert rep_penalty == 1.3
 
     def test_force_sampling(self):
@@ -692,7 +709,7 @@ class TestGetSamplingParams:
             temperature=0.5, top_p=0.8, max_tokens=4096, force_sampling=True
         )
 
-        temp, top_p, _, _, _, _, _, max_tokens, _, _ = get_sampling_params(
+        temp, top_p, _, _, _, _, _, max_tokens, _, _, _ = get_sampling_params(
             0.9, 0.99, req_max_tokens=8192
         )
         assert temp == 0.5  # forced, not request
@@ -710,7 +727,7 @@ class TestGetSamplingParams:
             manager.set_settings("test-model", settings)
             self._state.settings_manager = manager
 
-            _, _, _, _, _, _, _, max_tokens, _, _ = get_sampling_params(
+            _, _, _, _, _, _, _, max_tokens, _, _, _ = get_sampling_params(
                 None, None, "test-model", req_max_tokens=1024
             )
             assert max_tokens == 1024  # request cap wins even in force mode
@@ -726,7 +743,7 @@ class TestGetSamplingParams:
             manager.set_settings("test-model", settings)
             self._state.settings_manager = manager
 
-            _, _, _, _, _, _, _, max_tokens, _, _ = get_sampling_params(
+            _, _, _, _, _, _, _, max_tokens, _, _, _ = get_sampling_params(
                 None, None, "test-model"
             )
             assert max_tokens == 8192  # model setting wins when request omits cap
@@ -743,7 +760,7 @@ class TestGetSamplingParams:
             self._state.settings_manager = manager
             self._state.sampling = SamplingDefaults(max_tokens=4096)
 
-            _, _, _, _, _, _, _, max_tokens, _, _ = get_sampling_params(
+            _, _, _, _, _, _, _, max_tokens, _, _, _ = get_sampling_params(
                 None, None, "test-model"
             )
             assert max_tokens == 8192  # model setting, not global 4096

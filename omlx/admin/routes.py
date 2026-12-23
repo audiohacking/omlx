@@ -478,6 +478,7 @@ class ModelSettingsRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     repetition_penalty: float | None = Field(default=None, ge=0)
+    repetition_context_size: int | None = Field(default=None, ge=0)
     min_p: float | None = Field(default=None, ge=0, le=1)
     presence_penalty: float | None = None
     force_sampling: bool | None = None
@@ -3368,6 +3369,8 @@ async def update_model_settings(
         current_settings.top_k = request.top_k
     if "repetition_penalty" in sent:
         current_settings.repetition_penalty = request.repetition_penalty
+    if "repetition_context_size" in sent:
+        current_settings.repetition_context_size = request.repetition_context_size
     if "min_p" in sent:
         current_settings.min_p = request.min_p
     if "presence_penalty" in sent:

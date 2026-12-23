@@ -535,6 +535,7 @@ class ModelSettings:
     top_p: Optional[float] = None
     top_k: Optional[int] = None
     repetition_penalty: Optional[float] = None
+    repetition_context_size: Optional[int] = None
     min_p: Optional[float] = None
     presence_penalty: Optional[float] = None
     force_sampling: bool = False

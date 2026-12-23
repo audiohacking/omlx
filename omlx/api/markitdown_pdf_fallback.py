@@ -161,6 +161,7 @@ async def stream_pdf_with_ocr_engine(
         max_tokens,
         xtc_probability,
         xtc_threshold,
+        settings_repetition_context_size,
     ) = get_sampling_params(None, None, model_id)
     chat_kwargs = {
         "max_tokens": max_tokens,
