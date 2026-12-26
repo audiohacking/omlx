@@ -47,7 +47,7 @@
 >
 > *oMLX persists KV cache across a hot in-memory tier and cold SSD tier - even when context changes mid-conversation, all past context stays cached and reusable across requests, making local LLMs practical for real coding work with tools like Claude Code. That's why I built it.*
 
-> **About this fork (audiohacking/omlx).** It tracks [jundot/omlx](https://github.com/jundot/omlx) and adds two
+> **About this fork ([audiohacking/omlx-m3-ultra](https://github.com/audiohacking/omlx-m3-ultra)).** It tracks [jundot/omlx](https://github.com/jundot/omlx) and adds two
 > things for the [oMLX Strix/AMD Helper](https://github.com/audiohacking/omlx-strix-helper), which pairs an AMD Strix
 > Halo as a prefill accelerator: the Prefill Accelerator over a direct Thunderbolt/USB link, and splitting Inkling 2
 > Mini inside its repeated layers. For coding agents, use
